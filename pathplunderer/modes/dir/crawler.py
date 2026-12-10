@@ -1,0 +1,429 @@
+"""Queue-based recursive live endpoint crawler with safety limits and context expansion."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+from ...constants import (
+    CRAWL_JUNK_EXTS,
+    CRAWL_SENSITIVE_EXTS,
+    DEFAULT_MAX_CRAWL_PAGES,
+    DEFAULT_MAX_CRAWL_REQUESTS,
+    DEFAULT_MAX_REDIRECTS,
+)
+from ...core.deduplication import DeduplicationRegistry
+from ...core.response_analyzer import detect_wp_assets
+from ...core.url_utils import (
+    canonicalize_url,
+    expand_url_with_context_paths,
+    resolve_url,
+    same_origin,
+    url_extension,
+)
+from ...output import Fore, ScanResult, tqdm
+from .directory_listing import DirectoryListing, is_directory_listing, parse_directory_listing
+from .endpoint_discovery import extract_link_references
+from .filtering import ResponseFilter
+from .recursion import RecursionManager
+
+
+@dataclass
+class CrawlTask:
+    """Single item in the live recursive crawl work queue."""
+
+    url: str
+    depth: int
+    source_page: str
+    discovery_source: str = "crawl"
+    context_label: str = "source"
+    raw_ref: Optional[str] = None
+    prefetched_resp: Any = None
+    redirect_hops: int = 0
+
+
+class RecursiveCrawler:
+    """Controlled queue-based crawler that discovers and queues nested endpoints live."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        registry: DeduplicationRegistry,
+        recursion_manager: RecursionManager,
+        response_filter: ResponseFilter,
+        request_fn: Callable[..., Any],
+        on_result: Callable[[ScanResult], None],
+        on_dir_listing: Callable[[DirectoryListing, str, str], None],
+        crawl_paths: Optional[List[str]] = None,
+        max_depth: int = 4,
+        max_pages: int = DEFAULT_MAX_CRAWL_PAGES,
+        max_requests: int = DEFAULT_MAX_CRAWL_REQUESTS,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        threads: int = 10,
+        same_origin_only: bool = True,
+        dont_scan: Optional[List[str]] = None,
+        wp_detect: bool = False,
+        collect_words: bool = False,
+        extract_links_flag: bool = False,
+        collect_exts: bool = False,
+        do_extract_secrets: bool = False,
+        discovered_words: Optional[Set[str]] = None,
+        discovered_exts: Optional[Set[str]] = None,
+        pending_secret_urls: Optional[List[Tuple[str, str]]] = None,
+        crawled_page_bodies: Optional[List[Tuple[str, str]]] = None,
+        no_color: bool = False,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.base_url = base_url if base_url.endswith("/") else base_url + "/"
+        self.registry = registry
+        self.recursion_manager = recursion_manager
+        self.response_filter = response_filter
+        self.request_fn = request_fn
+        self.on_result = on_result
+        self.on_dir_listing = on_dir_listing
+        self.crawl_paths = list(crawl_paths or [])
+        self.max_depth = max_depth
+        self.max_pages = max_pages
+        self.max_requests = max_requests
+        self.max_redirects = max_redirects
+        self.threads = max(1, min(int(threads), 16))
+        self.same_origin_only = same_origin_only
+        self.dont_scan = dont_scan or []
+        self.wp_detect = wp_detect
+        self.collect_words = collect_words
+        self.extract_links_flag = extract_links_flag
+        self.collect_exts = collect_exts
+        self.do_extract_secrets = do_extract_secrets
+        self.discovered_words = discovered_words if discovered_words is not None else set()
+        self.discovered_exts = discovered_exts if discovered_exts is not None else set()
+        self.pending_secret_urls = pending_secret_urls if pending_secret_urls is not None else []
+        self.crawled_page_bodies = crawled_page_bodies if crawled_page_bodies is not None else []
+        self.no_color = no_color
+        self._stop = stop_event or threading.Event()
+
+        self._lock = threading.Lock()
+        self._pages_crawled = 0
+        self._requests_issued = 0
+        self._work_queue: queue.Queue[CrawlTask] = queue.Queue()
+        self._queued_keys: Set[str] = set()
+        self._host_sem = threading.Semaphore(self.threads)
+
+    def _is_dont_scan(self, url: str) -> bool:
+        return any(pat in url for pat in self.dont_scan)
+
+    def _enqueue_task(self, task: CrawlTask) -> bool:
+        if self._stop.is_set():
+            return False
+        if self.max_depth > 0 and task.depth > self.max_depth:
+            return False
+        if self._is_dont_scan(task.url):
+            return False
+        if self.same_origin_only and not same_origin(task.url, self.base_url):
+            return False
+
+        ext = url_extension(task.url)
+        if ext in CRAWL_JUNK_EXTS:
+            return False
+
+        key = self.registry.endpoint_key(task.url)
+        self.registry.register_discovery(
+            task.url,
+            source_page=task.source_page,
+            discovery_source=task.discovery_source,
+            depth=task.depth,
+        )
+        with self._lock:
+            if key in self._queued_keys:
+                return False
+            if self._pages_crawled >= self.max_pages or self._requests_issued >= self.max_requests:
+                return False
+            self._queued_keys.add(key)
+
+        self._work_queue.put(task)
+        return True
+
+    def _record_word_and_ext_signals(self, url: str) -> None:
+        if self.collect_words or self.extract_links_flag:
+            lpath = urlparse(url).path.strip("/")
+            with self._lock:
+                for seg in lpath.split("/"):
+                    seg = seg.strip()
+                    if seg and len(seg) >= 2:
+                        self.discovered_words.add(seg)
+                        base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
+                        if len(base_seg) >= 2:
+                            self.discovered_words.add(base_seg)
+        if self.collect_exts:
+            ext = url_extension(url)
+            if ext and len(ext) <= 6:
+                with self._lock:
+                    self.discovered_exts.add(ext)
+
+    def _handle_sensitive_hit(self, task: CrawlTask) -> None:
+        if not self.registry.try_claim_request(task.url):
+            return
+        with self._lock:
+            if self._requests_issued >= self.max_requests:
+                return
+            self._requests_issued += 1
+
+        with self._host_sem:
+            resp = self.request_fn("HEAD", task.url, allow_redirects=False)
+            if resp is None or getattr(resp, "status_code", 0) == 405:
+                resp = self.request_fn("GET", task.url, allow_redirects=False)
+
+        if resp is None or resp.status_code == 404:
+            return
+        if self.response_filter.should_filter(resp, request_url=task.url):
+            return
+
+        size = int(resp.headers.get("Content-Length", len(getattr(resp, "content", b"") or b"")) or 0)
+        ct = resp.headers.get("Content-Type", "")
+        fname = urlparse(task.url).path.rsplit("/", 1)[-1]
+        fext = ("." + fname.rsplit(".", 1)[-1]).upper() if "." in fname else ""
+        note = f"CRAWL | {fext}" if fext else "CRAWL"
+        if self.registry.try_claim_report(task.url):
+            res = ScanResult(
+                url=getattr(resp, "url", task.url) or task.url,
+                status=resp.status_code,
+                size=size,
+                method="HEAD",
+                note=note,
+                content_type=ct,
+                source_page=task.source_page,
+                discovery_source=task.discovery_source,
+                crawl_depth=task.depth,
+                tested=True,
+            )
+            self.on_result(res)
+
+    def _process_task(self, task: CrawlTask) -> None:
+        if self._stop.is_set():
+            return
+
+        # Sensitive files: HEAD-check, report, never parse body
+        if url_extension(task.url) in CRAWL_SENSITIVE_EXTS:
+            self._handle_sensitive_hit(task)
+            return
+
+        # Known open directory listings must not be crawled as normal HTML pages
+        if self.recursion_manager.is_dir_listing(task.url):
+            return
+
+        resp = task.prefetched_resp
+        was_prefetched = resp is not None
+
+        if resp is None:
+            if not self.registry.try_claim_request(task.url):
+                # Already requested previously (e.g. during dirbust), still parse if body was never parsed?
+                # If already requested without prefetched_resp, don't re-request unnecessarily!
+                return
+            with self._lock:
+                if self._pages_crawled >= self.max_pages or self._requests_issued >= self.max_requests:
+                    return
+                self._requests_issued += 1
+
+            with self._host_sem:
+                resp = self.request_fn("GET", task.url, allow_redirects=False)
+            if resp is None:
+                return
+        else:
+            self.registry.mark_requested(task.url)
+
+        sc = getattr(resp, "status_code", 0)
+        if sc == 404:
+            return
+        if self.response_filter.should_filter(resp, request_url=task.url):
+            return
+
+        with self._lock:
+            self._pages_crawled += 1
+
+        content: bytes = getattr(resp, "content", b"") or b""
+        size = len(content)
+        ct = (resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else "") or ""
+        bt = getattr(resp, "text", "") or ""
+        lines_cnt = bt.count("\n") + 1 if bt.strip() else 0
+        words_cnt = len(bt.split()) if bt.strip() else 0
+        redir = resp.headers.get("Location", "") if sc in (301, 302, 303, 307, 308) else ""
+
+        # Check directory listing BEFORE ordinary crawling
+        if is_directory_listing(bt, status_code=sc, content_type=ct):
+            listing = parse_directory_listing(
+                task.url,
+                bt,
+                case_sensitive_paths=self.registry.case_sensitive_paths,
+            )
+            self.recursion_manager.mark_dir_listing(task.url)
+            self.on_dir_listing(listing, task.source_page or task.url, "crawl")
+            if self.do_extract_secrets:
+                with self._lock:
+                    self.pending_secret_urls.append((task.url, bt))
+            return
+
+        # Emit newly discovered crawl endpoint immediately (if not already reported by dirbust)
+        if not was_prefetched and self.registry.try_claim_report(task.url):
+            res = ScanResult(
+                url=task.url,
+                status=sc,
+                size=size,
+                lines=lines_cnt,
+                words=words_cnt,
+                redirect=redir,
+                method="GET",
+                note="CRAWL",
+                content_type=ct.split(";", 1)[0].strip(),
+                source_page=task.source_page,
+                discovery_source=task.discovery_source if task.context_label == "source" else f"crawl:{task.context_label}",
+                crawl_depth=task.depth,
+                tested=True,
+            )
+            self.on_result(res)
+
+        # Follow same-origin redirects safely with loop & hop limits
+        if sc in (301, 302, 303, 307, 308) and redir:
+            resolved_redir = resolve_url(task.url, redir)
+            if (
+                resolved_redir
+                and (not self.same_origin_only or same_origin(resolved_redir, self.base_url))
+                and task.redirect_hops < self.max_redirects
+                and self.registry.record_redirect(task.url, resolved_redir)
+            ):
+                self.recursion_manager.evaluate_response_for_dirs(
+                    request_url=task.url,
+                    resp=resp,
+                    source="crawl",
+                )
+                self._enqueue_task(
+                    CrawlTask(
+                        url=resolved_redir,
+                        depth=task.depth,
+                        source_page=task.url,
+                        discovery_source="crawl_redirect",
+                        context_label=task.context_label,
+                        redirect_hops=task.redirect_hops + 1,
+                    )
+                )
+            return
+
+        # Drop binary bodies from HTML/JS link parsing
+        if any(
+            t in ct.lower()
+            for t in ("image/", "video/", "audio/", "font/", "application/octet-stream", "application/pdf", "text/css")
+        ):
+            return
+
+        if not self.registry.try_claim_parse(task.url):
+            return
+
+        if sc < 400 and bt:
+            with self._lock:
+                self.crawled_page_bodies.append((task.url, bt))
+
+        if self.do_extract_secrets and sc < 400 and bt:
+            with self._lock:
+                self.pending_secret_urls.append((task.url, bt))
+
+        if self.wp_detect and bt:
+            detect_wp_assets(task.url, bt, self.no_color)
+
+        # Extract links & endpoints
+        link_refs = extract_link_references(
+            task.url,
+            bt,
+            same_origin_only=self.same_origin_only,
+            content_type=ct,
+        )
+        extracted_urls = [u for u, _ in link_refs]
+
+        # Feed directories discovered from response/links into unified recursion queue
+        self.recursion_manager.evaluate_response_for_dirs(
+            request_url=task.url,
+            resp=resp,
+            source="crawl",
+            extracted_links=extracted_urls,
+        )
+
+        next_depth = task.depth + 1
+        if self.max_depth > 0 and next_depth > self.max_depth:
+            return
+
+        # Immediately expand discovered links with source context + --crawl-path contexts and queue
+        for resolved_lnk, raw_ref in link_refs:
+            if self._stop.is_set():
+                break
+            self._record_word_and_ext_signals(resolved_lnk)
+
+            expanded = expand_url_with_context_paths(
+                resolved_lnk,
+                self.base_url,
+                self.crawl_paths,
+                raw_ref=raw_ref,
+                case_sensitive=self.registry.case_sensitive_paths,
+                same_origin_only=self.same_origin_only,
+            )
+            for candidate_url, ctx_label in expanded:
+                self._enqueue_task(
+                    CrawlTask(
+                        url=candidate_url,
+                        depth=next_depth,
+                        source_page=task.url,
+                        discovery_source="crawl" if ctx_label == "source" else "crawl_context",
+                        context_label=ctx_label,
+                        raw_ref=raw_ref,
+                    )
+                )
+
+    def crawl(self, seed_tasks: List[CrawlTask]) -> None:
+        """Run concurrent queue-based recursive crawling from initial seed pages."""
+        for seed in seed_tasks:
+            # Allow prefetched seeds to bypass _queued_keys if never parsed yet
+            if seed.prefetched_resp is not None:
+                key = self.registry.endpoint_key(seed.url)
+                with self._lock:
+                    if key in self._queued_keys:
+                        continue
+                    self._queued_keys.add(key)
+                self._work_queue.put(seed)
+            else:
+                self._enqueue_task(seed)
+
+        if self._work_queue.empty():
+            return
+
+        active_lock = threading.Lock()
+        active_workers = 0
+
+        def _worker() -> None:
+            nonlocal active_workers
+            while not self._stop.is_set():
+                try:
+                    task = self._work_queue.get(timeout=0.05)
+                except queue.Empty:
+                    with active_lock:
+                        if active_workers == 0 and self._work_queue.empty():
+                            return
+                    continue
+
+                with active_lock:
+                    active_workers += 1
+                try:
+                    self._process_task(task)
+                finally:
+                    with active_lock:
+                        active_workers -= 1
+                    self._work_queue.task_done()
+
+        workers = [threading.Thread(target=_worker, daemon=True) for _ in range(self.threads)]
+        for t in workers:
+            t.start()
+        while any(t.is_alive() for t in workers):
+            for t in workers:
+                t.join(timeout=0.1)
+            if self._stop.is_set():
+                break

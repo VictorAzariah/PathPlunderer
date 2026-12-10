@@ -1,0 +1,1498 @@
+"""Main PathPlunderer dir-mode scanner orchestrator."""
+
+from __future__ import annotations
+
+import json
+import re
+import signal
+import sys
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+from random import choice
+from string import ascii_letters
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+from ...config import load_wordlist, normalize_cli_path, resolve_default_wordlist
+from ...constants import (
+    BACKUP_EXTS,
+    DEFAULT_BLACKLIST,
+    DEFAULT_DEPTH,
+    DEFAULT_MAX_CRAWL_PAGES,
+    DEFAULT_MAX_CRAWL_REQUESTS,
+    DEFAULT_MAX_REDIRECTS,
+    DEFAULT_RATE_LIMIT,
+    DEFAULT_RESP_LIMIT,
+    DEFAULT_RETRY,
+    DEFAULT_STATUS_CODES,
+    DEFAULT_THREADS,
+    DEFAULT_TIMEOUT,
+    USER_AGENT_LIST,
+)
+from ...core.deduplication import DeduplicationRegistry
+from ...core.http_client import HttpClient, create_session, detect_scheme
+from ...core.rate_limiter import AdaptiveRequestController, RateLimiter
+from ...core.response_analyzer import (
+    WildcardProfile,
+    build_wildcard_profile,
+    extract_secrets,
+    lister,
+)
+from ...core.url_utils import canonicalize_url, normalize_context_path, resolve_url, same_origin, url_extension
+from ...core.validators import validate_regex
+from ...output import (
+    Fore,
+    ScanResult,
+    Style,
+    colorize_status,
+    divider,
+    pretty_banner,
+    tqdm,
+    write_csv_results,
+    write_jsonl_results,
+)
+from .crawler import CrawlTask, RecursiveCrawler
+from .directory_listing import (
+    DirectoryListing,
+    enumerate_listing_entries,
+    is_directory_listing,
+    parse_directory_listing,
+)
+from .endpoint_discovery import (
+    extract_links,
+    mine_params,
+    run_bypass_for_target,
+    run_secrets_crawl,
+    run_secrets_pass,
+    run_wayback,
+)
+from .filtering import ResponseFilter
+from .probe import ProbeRunner
+from .recursion import RecursionManager
+
+try:
+    from requests.auth import HTTPBasicAuth
+    from requests.utils import default_user_agent
+    import requests
+except ImportError:
+    HTTPBasicAuth = None  # type: ignore[assignment]
+    requests = None  # type: ignore[assignment]
+
+    def default_user_agent() -> str:  # type: ignore[misc]
+        return "PathPlunderer/4.3"
+
+
+class PathPlunderer:
+    """Web directory/file scanner, recursive crawler, prober, 403 bypasser, and secret extractor."""
+
+    def __init__(
+        self,
+        url: str,
+        wordfile: str = "-",
+        threads: int = DEFAULT_THREADS,
+        exts: Optional[list] = None,
+        logfile: Optional[str] = None,
+        codes: Optional[list] = None,
+        blacklist_codes: Optional[list] = None,
+        user: Optional[str] = None,
+        password: Optional[str] = None,
+        force: bool = False,
+        user_agent: Optional[str] = None,
+        random_agent: bool = False,
+        proxy_url: str = "",
+        replay_proxy: str = "",
+        insecure: bool = False,
+        timeout: int = DEFAULT_TIMEOUT,
+        follow_redirect: bool = False,
+        cookies: str = "",
+        headers: str = "",
+        no_canonicalize_headers: bool = False,
+        methods: str = "GET",
+        data: str = "",
+        data_json: str = "",
+        data_urlencoded: str = "",
+        add_slash: bool = False,
+        bypass_403: bool = False,
+        bypass_only: bool = False,
+        bypass_urls: Optional[list] = None,
+        wayback: bool = False,
+        wayback_only: bool = False,
+        wayback_all: bool = False,
+        wayback_output: Optional[str] = None,
+        wayback_filter_status: Optional[list] = None,
+        extract_secrets: bool = False,
+        extract_links: bool = False,
+        wp_detect: bool = False,
+        probe: bool = False,
+        list_dir: bool = False,
+        no_redirect: bool = False,
+        param_mine: bool = False,
+        crawl: bool = True,
+        rate_limit: float = DEFAULT_RATE_LIMIT,
+        delay: float = 0.0,
+        retry: bool = False,
+        retry_attempts: int = DEFAULT_RETRY,
+        quiet: bool = False,
+        no_progress: bool = False,
+        no_error: bool = False,
+        no_color: bool = False,
+        no_status: bool = False,
+        hide_length: bool = False,
+        output_json: bool = False,
+        verbose: int = 0,
+        no_recursion: bool = False,
+        smart_recurse: bool = True,
+        depth: int = DEFAULT_DEPTH,
+        filter_size: Optional[list] = None,
+        filter_words: Optional[list] = None,
+        filter_lines: Optional[list] = None,
+        filter_regex: Optional[str] = None,
+        filter_status: Optional[list] = None,
+        filter_similar: Optional[str] = None,
+        exclude_length: Optional[list] = None,
+        collect_backups: bool = False,
+        collect_extensions: bool = False,
+        collect_words: bool = False,
+        wordlist_offset: int = 0,
+        client_cert: Optional[str] = None,
+        client_key: Optional[str] = None,
+        debug: bool = False,
+        auto_throttle: bool = False,
+        burp: bool = False,
+        query_params: str = "",
+        pattern_file: Optional[str] = None,
+        dont_scan: Optional[list] = None,
+        response_size_limit: int = DEFAULT_RESP_LIMIT,
+        # v4.3 additions
+        crawl_paths: Optional[List[str]] = None,
+        probe_paths: Optional[List[str]] = None,
+        case_sensitive_paths: bool = False,
+        debug_recursion: bool = False,
+        max_crawl_depth: Optional[int] = None,
+        max_crawl_pages: int = DEFAULT_MAX_CRAWL_PAGES,
+        max_crawl_requests: int = DEFAULT_MAX_CRAWL_REQUESTS,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        output_jsonl: Optional[str] = None,
+        output_csv: Optional[str] = None,
+        save_state_file: Optional[str] = None,
+        resume_state_file: Optional[str] = None,
+    ) -> None:
+        # ── Wordlist loading ──
+        self.wordlist: List[str] = []
+        if wordfile and wordfile != "-":
+            wordfile = normalize_cli_path(wordfile) or wordfile
+
+        default_wl = resolve_default_wordlist()
+        if wordfile == "-" and default_wl.exists() and not bypass_only:
+            if sys.stdin.isatty():
+                wordfile = str(default_wl)
+
+        if not bypass_only:
+            if wordfile == "-":
+                if not sys.stdin.isatty():
+                    self.wordlist = [line.strip() for line in sys.stdin if line.strip()]
+                else:
+                    raise ValueError(
+                        f"No wordlist specified and default not found at {default_wl}.\n"
+                        "  Use -w <file>  or create Wordlists/common.txt next to PathPlunderer."
+                    )
+            else:
+                self.wordlist = load_wordlist(
+                    wordfile,
+                    offset=wordlist_offset,
+                    pattern_file=pattern_file,
+                    allow_stdin=False,
+                )
+
+        # ── URL ──
+        if not url.startswith(("http://", "https://")):
+            url = detect_scheme(url, no_color=no_color)
+        self.url = self.base_url = url if url.endswith("/") else url + "/"
+        self.wordfile = wordfile
+
+        # ── Options ──
+        self.threads = max(1, int(threads))
+        self.exts = lister(exts) if exts else [""]
+        self.logfile = logfile
+        self.codes = lister(codes) if codes else DEFAULT_STATUS_CODES[:]
+        self.blacklist_codes = lister(blacklist_codes) if blacklist_codes else DEFAULT_BLACKLIST[:]
+        self.user = user
+        self.password = password
+        self.force = force
+        self.random_agent = random_agent
+        self.user_agent = choice(USER_AGENT_LIST) if random_agent else (user_agent or default_user_agent())
+        self.proxy_url = proxy_url
+        self.replay_proxy = replay_proxy
+        self.insecure = insecure
+        self.timeout = timeout
+        self.follow_redirect = follow_redirect
+        self.cookies_raw = cookies
+        self.headers_raw = headers
+        self.no_canon_hdrs = no_canonicalize_headers
+        self.methods = methods.upper()
+        self.data = data
+        self.add_slash = add_slash
+        self.bypass_403 = bypass_403
+        self.bypass_only = bypass_only
+        self.bypass_urls = bypass_urls or []
+        self.wayback = wayback
+        self.wayback_only = wayback_only
+        self.wayback_all = wayback_all
+        self.wayback_output = wayback_output
+        self.wayback_filter_status = [int(s) for s in wayback_filter_status] if wayback_filter_status else []
+        self.do_extract_secrets = extract_secrets
+        self.do_extract_links = extract_links
+        self.wp_detect = wp_detect
+        self.probe_paths = [normalize_context_path(p).rstrip("/") or "/" for p in (probe_paths or []) if p and p.strip()]
+        self.probe = bool(probe or self.probe_paths)
+        self.list_dir = list_dir
+        self.no_redirect = no_redirect
+        self.param_mine = param_mine
+        self.crawl = crawl
+        self.crawl_paths = [normalize_context_path(p).rstrip("/") or "/" for p in (crawl_paths or []) if p and p.strip()]
+        self.case_sensitive_paths = case_sensitive_paths
+        self.debug_recursion = debug_recursion
+        self.max_crawl_depth = max_crawl_depth if max_crawl_depth is not None else (depth if depth > 0 else DEFAULT_DEPTH)
+        self.max_crawl_pages = max_crawl_pages
+        self.max_crawl_requests = max_crawl_requests
+        self.max_redirects = max_redirects
+
+        self.rate_limiter = RateLimiter(rate_limit)
+        self.delay = delay
+        self.retry = retry
+        self.retry_attempts = retry_attempts
+        self.quiet = quiet
+        self.no_progress = no_progress
+        self.no_error = no_error
+        self.no_color = no_color
+        self.no_status = no_status
+        self.hide_length = hide_length
+        self.output_json = output_json
+        self.output_jsonl = output_jsonl
+        self.output_csv = output_csv
+        self.save_state_file = save_state_file
+        self.resume_state_file = resume_state_file
+        self.verbose = verbose
+        self.no_recursion = no_recursion
+        self.smart_recurse = smart_recurse
+        self.depth = depth
+        self.filter_size = [int(s) for s in filter_size] if filter_size else []
+        self.filter_words = [int(w) for w in filter_words] if filter_words else []
+        self.filter_lines = [int(l) for l in filter_lines] if filter_lines else []
+        self.filter_regex = validate_regex(filter_regex)
+        self.filter_status = [int(c) for c in filter_status] if filter_status else []
+        self.exclude_length = [int(x) for x in exclude_length] if exclude_length else []
+        self.filter_similar = filter_similar
+        self.collect_backups = collect_backups
+        self.collect_exts = collect_extensions
+        self.collect_words = collect_words
+        self.client_cert = client_cert
+        self.client_key = client_key
+        self.debug = debug
+        self.auto_throttle = auto_throttle
+        self.query_params = query_params
+        self.dont_scan = dont_scan or []
+        self.resp_size_limit = response_size_limit
+
+        if burp:
+            self.proxy_url = "http://127.0.0.1:8080"
+            self.insecure = True
+
+        if data_json:
+            self.data = data_json
+            self.headers_raw = (headers + ",Content-Type: application/json").lstrip(",")
+            self.methods = "POST"
+        elif data_urlencoded:
+            self.data = data_urlencoded
+            self.headers_raw = (headers + ",Content-Type: application/x-www-form-urlencoded").lstrip(",")
+            self.methods = "POST"
+
+        # ── State & subsystems ──
+        self.results: List[ScanResult] = []
+        self.found_paths: List[str] = []
+        self.discovered_exts: Set[str] = set()
+        self.discovered_words: Set[str] = set()
+        self.all_secrets: List[Dict[str, Any]] = []
+        self.directory_listings: Dict[str, DirectoryListing] = {}
+        self.dir_listing_dirs: Set[str] = set()
+        self.wildcard_hash: Optional[str] = None
+        self.wildcard_body: Optional[bytes] = None
+        self.wildcard_profile: WildcardProfile = WildcardProfile()
+        self.filter_similar_body: Optional[bytes] = None
+
+        self._lock = threading.Lock()
+        self._print_lock = threading.Lock()
+        self.auth: Any = None
+        self.start_time = 0.0
+        self._stop = threading.Event()
+        self._pending_secret_urls: List[Tuple[str, str]] = []
+        self._pending_bypass: List[Tuple[str, str]] = []
+        self._crawl_page_bodies: List[Tuple[str, str]] = []
+        self._dir_prefetched_resps: List[Tuple[str, Any, str]] = []
+        self._initial_base_resp: Any = None
+
+        self.registry = DeduplicationRegistry(case_sensitive_paths=self.case_sensitive_paths)
+        self.recursion_manager = RecursionManager(
+            base_url=self.url,
+            max_depth=self.depth,
+            no_recursion=self.no_recursion,
+            smart_recurse=self.smart_recurse,
+            case_sensitive_paths=self.case_sensitive_paths,
+            dont_scan=self.dont_scan,
+            debug_recursion=self.debug_recursion,
+            no_color=self.no_color,
+        )
+        self.controller = AdaptiveRequestController(
+            max_threads=self.threads,
+            rate_limiter=self.rate_limiter,
+            auto_throttle=self.auto_throttle,
+            on_log=lambda msg: tqdm.write((Fore.YELLOW + msg + Fore.RESET) if not self.no_color else msg),
+        )
+        self.http_client = HttpClient(
+            session_factory=self._make_session,
+            timeout=self.timeout,
+            follow_redirect=self.follow_redirect,
+            retry=self.retry,
+            retry_attempts=self.retry_attempts,
+            delay=self.delay,
+            rate_limiter=self.rate_limiter,
+            controller=self.controller,
+            dont_scan=self.dont_scan,
+            query_params=self.query_params,
+            response_size_limit=self.resp_size_limit,
+            verbose=self.verbose,
+            debug=self.debug,
+            no_error=self.no_error,
+            no_color=self.no_color,
+            stop_event=self._stop,
+        )
+        self.response_filter = self._build_response_filter()
+        self._replay_session: Any = None
+
+    @property
+    def _timeout_count(self) -> int:
+        return self.controller.timeout_count
+
+    @property
+    def _throttled(self) -> bool:
+        return self.controller.throttled
+
+    @property
+    def _current_threads(self) -> int:
+        return self.controller.current_threads
+
+    @property
+    def _requested_targets(self) -> Set[str]:
+        return self.registry._requested_keys
+
+    def _build_response_filter(self) -> ResponseFilter:
+        return ResponseFilter(
+            filter_status=self.filter_status,
+            blacklist_codes=self.blacklist_codes,
+            filter_size=self.filter_size,
+            exclude_length=self.exclude_length,
+            filter_words=self.filter_words,
+            filter_lines=self.filter_lines,
+            filter_regex=self.filter_regex,
+            wildcard_hash=self.wildcard_hash,
+            wildcard_profile=self.wildcard_profile,
+            filter_similar_body=self.filter_similar_body,
+        )
+
+    def _make_session(self) -> Any:
+        return create_session(
+            insecure=self.insecure,
+            proxy_url=self.proxy_url,
+            user_agent=self.user_agent,
+            random_agent=self.random_agent,
+            headers_raw=self.headers_raw,
+            no_canonicalize_headers=self.no_canon_hdrs,
+            cookies_raw=self.cookies_raw,
+            client_cert=self.client_cert,
+            client_key=self.client_key,
+            auth=self.auth,
+        )
+
+    def _request(
+        self,
+        session: Any,
+        method: str,
+        url: str,
+        headers: Optional[dict] = None,
+        data: Any = None,
+        allow_redirects: Optional[bool] = None,
+    ) -> Any:
+        return self.http_client.request(
+            method,
+            url,
+            headers=headers,
+            data=data,
+            session=session,
+            allow_redirects=allow_redirects,
+        )
+
+    def _should_filter(self, resp: Any, request_url: str = "") -> bool:
+        return self.response_filter.should_filter(resp, request_url=request_url)
+
+    def _replay_hit(self, result: ScanResult) -> None:
+        if not self.replay_proxy or result.status == 0:
+            return
+        try:
+            if self._replay_session is None:
+                self._replay_session = create_session(
+                    insecure=True,
+                    proxy_url=self.replay_proxy,
+                    user_agent=self.user_agent,
+                    headers_raw=self.headers_raw,
+                    no_canonicalize_headers=self.no_canon_hdrs,
+                    cookies_raw=self.cookies_raw,
+                    auth=self.auth,
+                )
+            self._replay_session.request(
+                result.method or "GET",
+                result.url,
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+        except Exception:
+            pass
+
+    def _format_result(self, result: ScanResult) -> str:
+        nc = self.no_color
+
+        def col(s: str, clr: str) -> str:
+            return s if nc else (clr + s + Fore.RESET)
+
+        sc = result.status
+        if sc == 0:
+            sc_col = Fore.CYAN
+        elif sc < 200:
+            sc_col = Fore.WHITE
+        elif sc < 300:
+            sc_col = Fore.GREEN
+        elif sc < 400:
+            sc_col = Fore.BLUE
+        elif sc in (401, 403):
+            sc_col = Fore.YELLOW
+        elif sc >= 500:
+            sc_col = Fore.MAGENTA
+        else:
+            sc_col = Fore.RED
+
+        sc_str = "IDX" if sc == 0 else f"{sc:<3}"
+        sc_s = col(sc_str, sc_col)
+        meth_s = col(f"{result.method:<4}", Fore.CYAN)
+
+        if not self.hide_length:
+            lc_s = col(f"{result.lines:>5}l", Fore.WHITE)
+            wc_s = col(f"{result.words:>7}w", Fore.WHITE)
+            sz_s = col(f"{result.size:>9}c", Fore.WHITE)
+            metrics = f" {lc_s} {wc_s} {sz_s}"
+        else:
+            metrics = ""
+
+        redir = f"  {col(chr(8594), Fore.BLUE)} {col(result.redirect, Fore.BLUE)}" if result.redirect else ""
+
+        meta_bits: List[str] = []
+        if result.note:
+            meta_bits.append(result.note)
+        if result.content_type and ("CRAWL" in result.note or "PROBE" in result.note):
+            meta_bits.append(f"ct:{result.content_type}")
+        if result.source_page and ("CRAWL" in result.note or "PROBE" in result.note or "LISTING" in result.note):
+            meta_bits.append(f"src:{result.source_page}")
+        if result.crawl_depth > 0 and "CRAWL" in result.note:
+            meta_bits.append(f"depth:{result.crawl_depth}")
+        note = f"  {col('[' + ' | '.join(meta_bits) + ']', Fore.YELLOW)}" if meta_bits else ""
+
+        sec = f"  {col('[SECRETS!]', Fore.RED + Style.BRIGHT)}" if result.secrets else ""
+        url_s = col(result.url, sc_col if sc < 300 else Fore.WHITE)
+
+        if self.no_status:
+            return f"  {url_s}{metrics}{redir}{note}{sec}"
+        return f"  {sc_s}  {meth_s}{metrics}  {url_s}{redir}{note}{sec}"
+
+    def _record_and_print_result(self, result: ScanResult, *, print_line: bool = True) -> None:
+        with self._lock:
+            self.results.append(result)
+        if print_line:
+            line = self._format_result(result)
+            with self._print_lock:
+                tqdm.write(line)
+                if self.logfile:
+                    self._log(line)
+        self._replay_hit(result)
+
+    def _handle_directory_listing(
+        self,
+        listing: DirectoryListing,
+        source_page: str,
+        discovery_source: str,
+    ) -> None:
+        """Report an open directory listing and record its visible entries without crawling them."""
+        norm_dir = listing.url if listing.url.endswith("/") else listing.url + "/"
+        with self._lock:
+            is_new_listing = norm_dir not in self.directory_listings
+            self.directory_listings[norm_dir] = listing
+            self.dir_listing_dirs.add(norm_dir)
+        self.recursion_manager.mark_dir_listing(norm_dir)
+
+        if not is_new_listing:
+            return
+
+        yel = "" if self.no_color else Fore.YELLOW
+        rst = "" if self.no_color else Fore.RESET
+        with self._print_lock:
+            tqdm.write(f"{yel}  [DIR-LIST] Open directory listing: {norm_dir}{rst}")
+            tqdm.write(
+                f"{yel}  [DIR-LIST] Parsed {len(listing.entries)} visible entries "
+                f"({len(listing.files)} file(s), {len(listing.directories)} dir(s)) from {norm_dir}{rst}"
+            )
+            if self.logfile:
+                self._log(f"  [DIR-LIST] Open directory listing: {norm_dir} ({len(listing.entries)} entries)")
+
+        # Record the listing URL itself if not yet recorded
+        if self.registry.try_claim_report(norm_dir):
+            listing_res = ScanResult(
+                url=norm_dir,
+                status=200,
+                size=0,
+                method="GET",
+                note="DIR-LISTING",
+                content_type="text/html",
+                source_page=source_page,
+                discovery_source=discovery_source,
+                tested=True,
+            )
+            with self._lock:
+                self.results.append(listing_res)
+
+        # Record parsed entries passively WITHOUT issuing HTTP requests per item
+        for entry in listing.entries:
+            self.registry.register_discovery(
+                entry.url,
+                source_page=norm_dir,
+                discovery_source="dir_listing_parse",
+            )
+            if self.registry.try_claim_report(entry.url):
+                entry_res = ScanResult(
+                    url=entry.url,
+                    status=0,
+                    size=0,
+                    method="LIST",
+                    note="DIR-LISTING-ENTRY (DIR)" if entry.is_dir else "DIR-LISTING-ENTRY (FILE)",
+                    source_page=norm_dir,
+                    discovery_source="dir_listing_parse",
+                    tested=False,
+                )
+                with self._lock:
+                    self.results.append(entry_res)
+                if self.logfile:
+                    self._log(f"  [DIR-LIST-ENTRY] {'DIR ' if entry.is_dir else 'FILE'} {entry.url}")
+
+    def _prechecks(self, session: Any) -> bool:
+        cyn = "" if self.no_color else Fore.CYAN
+        yel = "" if self.no_color else Fore.YELLOW
+        red = "" if self.no_color else Fore.RED
+        rst = "" if self.no_color else Fore.RESET
+
+        tqdm.write(f"{cyn}  [*] Calibrating server...{rst}")
+        if not self.url or self.url in ("http://", "https://", "http:/", "https:/"):
+            tqdm.write(f"{red}  [!] Invalid or empty URL — use -u https://target.com{rst}")
+            return False
+
+        if self.no_redirect:
+            tqdm.write(f"{cyn}  [*] --no-redirect: using provided URL as fixed base, skipping redirect follow.{rst}")
+
+        try:
+            probe = session.get(
+                self.url,
+                timeout=max(5, self.timeout),
+                allow_redirects=True,
+                verify=not self.insecure,
+                proxies={"http": self.proxy_url, "https": self.proxy_url} if self.proxy_url else None,
+            )
+            self._initial_base_resp = probe
+            if probe.url != self.url and not self.no_redirect:
+                landed = probe.url
+                orig_parsed = urlparse(self.url)
+                land_parsed = urlparse(landed)
+                landed_path = land_parsed.path
+                cross_host = not same_origin(self.url, landed)
+                is_file = "." in landed_path.rsplit("/", 1)[-1]
+                if cross_host:
+                    tqdm.write(
+                        f"{yel}  [*] Cross-host redirect ignored: {self.url} → {landed} (keeping original base){rst}"
+                    )
+                elif is_file:
+                    tqdm.write(
+                        f"{yel}  [*] Redirect to file ignored: {self.url} → {landed} (keeping base URL for scan){rst}"
+                    )
+                else:
+                    tqdm.write(f"{yel}  [*] Redirected: {self.url} → {landed}{rst}")
+                    self.url = landed if landed.endswith("/") else landed + "/"
+                    self.recursion_manager.base_url = self.url
+        except requests.exceptions.SSLError as exc:
+            tqdm.write(f"{red}  [!] SSL error — try -k / --insecure to skip TLS verification\n      ({exc}){rst}")
+            return False
+        except requests.exceptions.ProxyError as exc:
+            tqdm.write(f"{red}  [!] Proxy error: {exc}{rst}")
+            return False
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout, requests.exceptions.Timeout):
+            tqdm.write(
+                f"{red}  [!] Connection timed out reaching {self.url}"
+                f"\n      → Try --timeout {max(30, self.timeout * 2)} to allow more time.{rst}"
+            )
+            return False
+        except requests.exceptions.ConnectionError as exc:
+            err_str = str(exc).lower()
+            hint = ""
+            if "ssl" in err_str or "certificate" in err_str:
+                hint = "\n      → Try -k / --insecure to skip TLS verification"
+            elif "getaddrinfo" in err_str or "name or service not known" in err_str:
+                hint = "\n      → Check the hostname is correct and DNS resolves"
+            elif "connection refused" in err_str:
+                hint = "\n      → Is the server running and port open?"
+            tqdm.write(f"{red}  [!] Cannot reach {self.url}{hint}\n      ({exc}){rst}")
+            return False
+        except Exception as exc:
+            tqdm.write(f"{red}  [!] Connection error: {exc}{rst}")
+            return False
+
+        # Latency calibration
+        latencies: List[float] = []
+        for _ in range(3):
+            t0 = time.monotonic()
+            try:
+                session.get(self.url, timeout=15, allow_redirects=False)
+                latencies.append(time.monotonic() - t0)
+            except Exception:
+                pass
+        if latencies:
+            avg_ms = sum(latencies) / len(latencies) * 1000
+            p95_ms = sorted(latencies)[int(len(latencies) * 0.95)] * 1000
+            if self.timeout == DEFAULT_TIMEOUT:
+                self.timeout = max(5, int(sorted(latencies)[-1] * 5) + 2)
+                self.http_client.timeout = self.timeout
+            tqdm.write(
+                f"{cyn}  [*] Latency avg={avg_ms:.0f}ms p95={p95_ms:.0f}ms → "
+                f"timeout={self.timeout}s threads={self._current_threads}{rst}"
+            )
+        else:
+            tqdm.write(f"{yel}  [!] Could not measure latency — using defaults{rst}")
+
+        # Multi-probe soft-404 / wildcard / catch-all calibration
+        probes: List[Tuple[str, Any]] = []
+        tokens = [
+            "".join(choice(ascii_letters) for _ in range(24)),
+            "".join(choice(ascii_letters) for _ in range(24)),
+        ]
+        probe_urls = [self.url + tokens[0], self.url + tokens[1] + "/"]
+        first_ext = next((e for e in self.exts if e), "")
+        if first_ext:
+            ext_tok = "".join(choice(ascii_letters) for _ in range(20)) + first_ext
+            tokens.append(ext_tok)
+            probe_urls.append(self.url + ext_tok)
+
+        for tok, p_url in zip(tokens, probe_urls):
+            r = self._request(session, "GET", p_url, allow_redirects=False)
+            probes.append((tok, r))
+
+        self.wildcard_profile = build_wildcard_profile(probes, self.url)
+        if self.wildcard_profile.is_wildcard:
+            first_resp = next((resp for _, resp in probes if resp and resp.status_code not in (400, 404, 410)), None)
+            if first_resp is not None:
+                self.wildcard_body = getattr(first_resp, "content", b"")
+            codes_str = ",".join(map(str, sorted(self.wildcard_profile.status_codes)))
+            if not self.force:
+                tqdm.write(f"{yel}  [WARN] Wildcard detected (→{codes_str}). Use --force to scan anyway.{rst}")
+                return False
+            tqdm.write(f"{yel}  [WARN] Wildcard detected (→{codes_str}), --force enabled.{rst}")
+
+        if self.filter_similar:
+            r2 = self._request(session, "GET", self.filter_similar)
+            if r2:
+                self.filter_similar_body = r2.content
+
+        if self.user and self.password and HTTPBasicAuth is not None:
+            self.auth = HTTPBasicAuth(self.user, self.password)
+            self.http_client.reset_sessions()
+            session.auth = self.auth
+            r3 = self._request(session, "GET", self.url)
+            if r3 and r3.status_code == 401:
+                tqdm.write(f"{red}  [AUTH] Credentials rejected (401). Aborting.{rst}")
+                return False
+
+        self.response_filter = self._build_response_filter()
+        return True
+
+    def _brute(self, base: str, filename: str, pbar: Any) -> None:
+        filename = filename.lstrip("/")
+        target = base + filename
+        if self.add_slash and not target.endswith("/"):
+            target += "/"
+
+        if any(pat in target for pat in self.dont_scan):
+            if pbar:
+                pbar.update(1)
+            return
+
+        if not self.registry.try_claim_request(target):
+            if pbar:
+                pbar.update(1)
+            return
+
+        resp = self.http_client.request(self.methods, target, data=self.data)
+        if pbar:
+            pbar.update(1)
+        if resp is None:
+            return
+        if resp.status_code not in self.codes:
+            return
+        if self._should_filter(resp, request_url=target):
+            return
+
+        content = getattr(resp, "content", b"") or b""
+        size = len(content)
+        redirect = resp.headers.get("Location", "") if resp.status_code in (301, 302, 303, 307, 308) else ""
+        ct = (resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else "").split(";", 1)[0].strip()
+        bt = getattr(resp, "text", "") or ""
+        lines_cnt = bt.count("\n") + 1 if bt.strip() else 0
+        words_cnt = len(bt.split()) if bt.strip() else 0
+
+        is_listing = is_directory_listing(bt, status_code=resp.status_code, content_type=ct)
+        if is_listing:
+            listing = parse_directory_listing(
+                target,
+                bt,
+                case_sensitive_paths=self.case_sensitive_paths,
+            )
+            self._handle_directory_listing(listing, base, "wordlist")
+            if self.do_extract_secrets:
+                with self._lock:
+                    self._pending_secret_urls.append((target, bt))
+            return
+
+        # Redirect to a directory: follow once (without duplicating paths) to check if it's a listing
+        redirect_is_listing = False
+        if resp.status_code in (301, 302, 303, 307, 308) and redirect:
+            resolved_redir = resolve_url(target, redirect)
+            if resolved_redir and same_origin(resolved_redir, self.base_url) and resolved_redir.endswith("/"):
+                if self.registry.try_claim_request(resolved_redir):
+                    follow_resp = self.http_client.request("GET", resolved_redir, allow_redirects=False)
+                    if follow_resp and follow_resp.status_code == 200:
+                        f_ct = (follow_resp.headers.get("Content-Type", "") if hasattr(follow_resp, "headers") else "").split(";", 1)[0].strip()
+                        f_bt = getattr(follow_resp, "text", "") or ""
+                        if is_directory_listing(f_bt, status_code=200, content_type=f_ct):
+                            redirect_is_listing = True
+                            listing = parse_directory_listing(
+                                resolved_redir,
+                                f_bt,
+                                case_sensitive_paths=self.case_sensitive_paths,
+                            )
+                            self._handle_directory_listing(listing, target, "wordlist_redirect")
+                            if self.do_extract_secrets:
+                                with self._lock:
+                                    self._pending_secret_urls.append((resolved_redir, f_bt))
+
+        extracted_urls = (
+            extract_links(target, bt, same_origin_only=True, content_type=ct)
+            if (resp.status_code < 400 and bt)
+            else []
+        )
+
+        # Evaluate directory candidates from this response (trailing slash, redirect Location, child links)
+        added_dirs = self.recursion_manager.evaluate_response_for_dirs(
+            request_url=target,
+            resp=resp,
+            source="wordlist",
+            is_dir_listing_hit=False,
+            extracted_links=extracted_urls,
+        )
+        with self._lock:
+            for d in added_dirs:
+                if d not in self.found_paths:
+                    self.found_paths.append(d)
+
+        result = ScanResult(
+            url=getattr(resp, "url", target) or target,
+            status=resp.status_code,
+            size=size,
+            lines=lines_cnt,
+            words=words_cnt,
+            redirect=redirect,
+            method=self.methods,
+            content_type=ct,
+            source_page=base,
+            discovery_source="wordlist",
+            crawl_depth=self.recursion_manager.relative_depth(base),
+            tested=True,
+        )
+
+        with self._lock:
+            if self.do_extract_secrets and resp.status_code < 400 and bt:
+                self._pending_secret_urls.append((result.url, bt))
+            if self.bypass_403 and resp.status_code == 403:
+                self._pending_bypass.append((base, filename))
+            if resp.status_code < 400 and bt and not redirect_is_listing:
+                self._crawl_page_bodies.append((result.url, bt))
+                self._dir_prefetched_resps.append((result.url, resp, base))
+
+            if self.collect_exts:
+                if "." in filename:
+                    self.discovered_exts.add("." + filename.rsplit(".", 1)[-1])
+                for lnk in extracted_urls:
+                    ext = url_extension(lnk)
+                    if ext and (len(ext) <= 6 and ext[1:].isalpha() or ext in (".php", ".asp", ".aspx", ".jsp", ".do", ".action", ".cfm", ".cgi", ".pl", ".py", ".rb", ".env", ".json", ".xml", ".yaml", ".yml", ".conf", ".config", ".ini", ".log", ".bak", ".sql", ".gz", ".zip")):
+                        self.discovered_exts.add(ext)
+
+            if self.collect_words or self.do_extract_links:
+                for lnk in extracted_urls:
+                    lpath = urlparse(lnk).path.strip("/")
+                    for seg in lpath.split("/"):
+                        seg = seg.strip()
+                        if seg and len(seg) >= 2:
+                            self.discovered_words.add(seg)
+                            base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
+                            if base_seg and len(base_seg) >= 2:
+                                self.discovered_words.add(base_seg)
+
+        if not redirect_is_listing:
+            if self.registry.try_claim_report(result.url):
+                self._record_and_print_result(result, print_line=True)
+
+        if self.collect_backups and resp.status_code < 500:
+            for bext in BACKUP_EXTS:
+                if self._stop.is_set():
+                    break
+                b_url = target + bext
+                if not self.registry.try_claim_request(b_url):
+                    continue
+                bresp = self.http_client.request("GET", b_url)
+                if bresp is None or bresp.status_code >= 400 or self._should_filter(bresp, request_url=b_url):
+                    continue
+                if self.registry.try_claim_report(b_url):
+                    br = ScanResult(
+                        url=getattr(bresp, "url", b_url) or b_url,
+                        status=bresp.status_code,
+                        size=len(getattr(bresp, "content", b"") or b""),
+                        note="BACKUP",
+                        source_page=result.url,
+                        discovery_source="backup",
+                    )
+                    self._record_and_print_result(br, print_line=True)
+
+    def _scan_dir(
+        self,
+        base_url: str,
+        extra_words: Optional[List[str]] = None,
+        extra_exts: Optional[List[str]] = None,
+    ) -> None:
+        if extra_words is not None or extra_exts is not None:
+            combos: List[str] = []
+            if extra_words:
+                combos += [
+                    (w.strip().rstrip("/") if e == "" else w.strip().rstrip("/") + e)
+                    for w in extra_words
+                    for e in self.exts
+                    if w.strip()
+                ]
+            if extra_exts:
+                combos += [
+                    (w.strip().rstrip("/") + e)
+                    for w in self.wordlist
+                    for e in extra_exts
+                    if w.strip()
+                ]
+        else:
+            combos = [
+                (w.strip().rstrip("/") if e == "" else w.strip().rstrip("/") + e)
+                for w in self.wordlist
+                for e in self.exts
+                if w.strip()
+            ]
+
+        if not combos:
+            return
+
+        pbar = None
+        if not self.no_progress:
+            label = base_url.rstrip("/").rsplit("/", 1)[-1] or "/"
+            suffix = " [+words]" if extra_words else " [+exts]" if extra_exts else ""
+            pbar = tqdm(total=len(combos), desc=f"  {label}{suffix}", leave=False)
+
+        executor = None
+        try:
+            executor = ThreadPoolExecutor(max_workers=self._current_threads)
+            futures = [executor.submit(self._brute, base_url, combo, pbar) for combo in combos]
+            for fut in as_completed(futures):
+                if self._stop.is_set():
+                    for f in futures:
+                        f.cancel()
+                    break
+                try:
+                    fut.result()
+                except Exception as exc:
+                    if self.debug and not self.no_error:
+                        red = "" if self.no_color else Fore.RED
+                        rst = "" if self.no_color else Fore.RESET
+                        tqdm.write(f"{red}  [ERR] {exc}{rst}")
+        finally:
+            if executor:
+                executor.shutdown(wait=False)
+            if pbar:
+                pbar.close()
+
+    def _run_crawl_from_seeds(
+        self,
+        seed_urls: List[CrawlTask],
+    ) -> None:
+        if not seed_urls or self._stop.is_set():
+            return
+
+        def _on_crawl_result(res: ScanResult) -> None:
+            self._record_and_print_result(res, print_line=True)
+
+        crawler = RecursiveCrawler(
+            base_url=self.url,
+            registry=self.registry,
+            recursion_manager=self.recursion_manager,
+            response_filter=self.response_filter,
+            request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+            on_result=_on_crawl_result,
+            on_dir_listing=self._handle_directory_listing,
+            crawl_paths=self.crawl_paths,
+            max_depth=self.max_crawl_depth,
+            max_pages=self.max_crawl_pages,
+            max_requests=self.max_crawl_requests,
+            max_redirects=self.max_redirects,
+            threads=self.threads,
+            same_origin_only=True,
+            dont_scan=self.dont_scan,
+            wp_detect=self.wp_detect,
+            collect_words=self.collect_words,
+            extract_links_flag=self.do_extract_links,
+            collect_exts=self.collect_exts,
+            do_extract_secrets=self.do_extract_secrets,
+            discovered_words=self.discovered_words,
+            discovered_exts=self.discovered_exts,
+            pending_secret_urls=self._pending_secret_urls,
+            crawled_page_bodies=self._crawl_page_bodies,
+            no_color=self.no_color,
+            stop_event=self._stop,
+        )
+        crawler.crawl(seed_urls)
+
+    def _save_checkpoint(self, path: str) -> None:
+        payload = {
+            "version": "4.3",
+            "url": self.url,
+            "registry": self.registry.export_state(),
+            "recursion": self.recursion_manager.export_state(),
+            "results": [r.to_dict() for r in self.results],
+            "all_secrets": self.all_secrets,
+        }
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _load_checkpoint(self, path: str) -> None:
+        src = Path(path)
+        if not src.exists():
+            return
+        data = json.loads(src.read_text(encoding="utf-8"))
+        self.registry.restore_state(data.get("registry", {}))
+        self.recursion_manager.restore_state(data.get("recursion", {}))
+        for item in data.get("results", []):
+            self.results.append(ScanResult(**item))
+        self.all_secrets.extend(data.get("all_secrets", []))
+
+    def checkAndRun(self) -> List[ScanResult]:
+        """Execute full directory discovery, crawling, probing, bypass, secrets, and Wayback phases."""
+        if not self.quiet:
+            tqdm.write(pretty_banner(self.no_color))
+
+        def _handle_sigint(sig: Any, frame: Any) -> None:
+            self._stop.set()
+            yel = "" if self.no_color else Fore.YELLOW
+            rst = "" if self.no_color else Fore.RESET
+            tqdm.write(f"{yel}\n  [!] Ctrl+C — stopping...{rst}")
+
+        try:
+            signal.signal(signal.SIGINT, _handle_sigint)
+        except (OSError, ValueError):
+            pass
+
+        session = self._make_session()
+        if not self._prechecks(session):
+            return []
+
+        if self.logfile:
+            Path(self.logfile).write_text("", encoding="utf-8")
+        if not self.quiet:
+            self._print_header()
+        self.start_time = time.perf_counter()
+
+        if self.wayback_only or (self.wayback_all and not self.wayback):
+            run_wayback(
+                target_url=self.url,
+                session=session,
+                results=self.results,
+                all_secrets=self.all_secrets,
+                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                should_filter_fn=self._should_filter,
+                wayback_all=self.wayback_all,
+                wayback_output=self.wayback_output,
+                wayback_filter_status=self.wayback_filter_status,
+                do_extract_secrets=self.do_extract_secrets,
+                threads=self.threads,
+                no_progress=self.no_progress,
+                no_color=self.no_color,
+                debug=self.debug,
+                stop_event=self._stop,
+                on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
+                on_bypass_target=lambda base, p: run_bypass_for_target(
+                    base=base,
+                    path=p,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                    should_filter_fn=self._should_filter,
+                    threads=self.threads,
+                    verbose=self.verbose,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                ),
+            )
+            self._print_summary()
+            return self.results
+
+        if self.bypass_only:
+            targets: List[str] = []
+            seen_bp: Set[str] = set()
+            for raw in [self.url.rstrip("/")] + self.bypass_urls:
+                if raw not in seen_bp:
+                    seen_bp.add(raw)
+                    targets.append(raw)
+            yel = "" if self.no_color else Fore.YELLOW
+            rst = "" if self.no_color else Fore.RESET
+            tqdm.write(f"{yel}\n  [403 BYPASS] Bypass-only — {len(targets)} target(s){rst}")
+            for raw_url in targets:
+                if self._stop.is_set():
+                    break
+                if not raw_url.startswith(("http://", "https://")):
+                    raw_url = detect_scheme(raw_url, no_color=self.no_color)
+                parsed = urlparse(raw_url.rstrip("/"))
+                run_bypass_for_target(
+                    base=f"{parsed.scheme}://{parsed.netloc}",
+                    path=parsed.path or "/",
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                    should_filter_fn=self._should_filter,
+                    threads=self.threads,
+                    verbose=self.verbose,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                )
+            self._print_summary()
+            return self.results
+
+        if self.resume_state_file:
+            self._load_checkpoint(self.resume_state_file)
+        if not self.recursion_manager.has_pending() and not self.recursion_manager.scanned_urls():
+            self.recursion_manager.seed_root()
+
+        cyn = "" if self.no_color else Fore.CYAN
+        rst = "" if self.no_color else Fore.RESET
+        crawl_banner_printed = False
+
+        # Check if initial base URL itself is an open directory listing
+        if self._initial_base_resp is not None and self._initial_base_resp.status_code == 200:
+            init_ct = (
+                self._initial_base_resp.headers.get("Content-Type", "")
+                if hasattr(self._initial_base_resp, "headers")
+                else ""
+            )
+            init_bt = getattr(self._initial_base_resp, "text", "") or ""
+            if is_directory_listing(init_bt, status_code=200, content_type=init_ct):
+                listing = parse_directory_listing(
+                    self.url,
+                    init_bt,
+                    case_sensitive_paths=self.case_sensitive_paths,
+                )
+                self._handle_directory_listing(listing, self.url, "root")
+
+        try:
+            while not self._stop.is_set():
+                cand = self.recursion_manager.pop_next()
+                if cand is None:
+                    break
+
+                base = cand.url
+                if self.recursion_manager.is_dir_listing(base):
+                    continue
+
+                tqdm.write(f"{cyn}\n  [DIR] Scanning: {base}{rst}")
+                results_before = len(self.results)
+                prefetch_before = len(self._dir_prefetched_resps)
+                words_before = set(self.discovered_words)
+                exts_before = set(self.discovered_exts)
+
+                if self.wordlist:
+                    self._scan_dir(base)
+
+                if (self.collect_words or self.do_extract_links) and not self._stop.is_set():
+                    new_words = self.discovered_words - words_before
+                    if new_words:
+                        tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
+                        self._scan_dir(base, extra_words=list(new_words))
+
+                if self.collect_exts and not self._stop.is_set():
+                    new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
+                    if new_exts:
+                        self.exts.extend(new_exts)
+                        tqdm.write(
+                            f"{cyn}  [-E] {len(new_exts)} new extension(s) found: {' '.join(new_exts)} — rescanning {base}{rst}"
+                        )
+                        self._scan_dir(base, extra_exts=new_exts)
+
+                if self.crawl and not self._stop.is_set():
+                    if not crawl_banner_printed:
+                        tqdm.write(f"{cyn}\n  [CRAWL] Crawling discovered paths...{rst}")
+                        crawl_banner_printed = True
+
+                    seed_tasks: List[CrawlTask] = []
+                    if cand.depth == 0 and self._initial_base_resp is not None:
+                        seed_tasks.append(
+                            CrawlTask(
+                                url=base,
+                                depth=0,
+                                source_page=base,
+                                discovery_source="seed",
+                                prefetched_resp=self._initial_base_resp,
+                            )
+                        )
+                    else:
+                        seed_tasks.append(
+                            CrawlTask(
+                                url=base,
+                                depth=cand.depth,
+                                source_page=base,
+                                discovery_source="dir_seed",
+                            )
+                        )
+                    prefetched_map = {
+                        u: (r_obj, src_b)
+                        for u, r_obj, src_b in self._dir_prefetched_resps[prefetch_before:]
+                    }
+                    for res in self.results[results_before:]:
+                        if 0 < res.status < 400 and not self.recursion_manager.is_dir_listing(res.url):
+                            pf_obj, pf_src = prefetched_map.get(res.url, (None, base))
+                            seed_tasks.append(
+                                CrawlTask(
+                                    url=res.url,
+                                    depth=cand.depth,
+                                    source_page=pf_src,
+                                    discovery_source="dirbust_seed",
+                                    prefetched_resp=pf_obj,
+                                )
+                            )
+                    self._run_crawl_from_seeds(seed_tasks)
+
+                if self.save_state_file:
+                    self._save_checkpoint(self.save_state_file)
+
+        except Exception as exc:
+            if self.debug:
+                import traceback
+                traceback.print_exc()
+                red = "" if self.no_color else Fore.RED
+                tqdm.write(f"{red}  [SCAN ERR] {exc}{rst}")
+
+        # PHASE 2 — Probe
+        if self.probe and not self._stop.is_set():
+            probe_dirs = sorted(
+                d for d in self.recursion_manager.scanned_urls() if not self.recursion_manager.is_dir_listing(d)
+            )
+            prober = ProbeRunner(
+                base_url=self.url,
+                registry=self.registry,
+                response_filter=self.response_filter,
+                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                on_result=lambda r, _log_s: self._record_and_print_result(r, print_line=True),
+                probe_paths=self.probe_paths,
+                threads=self.threads,
+                dont_scan=self.dont_scan,
+                do_extract_secrets=self.do_extract_secrets,
+                all_secrets=self.all_secrets,
+                no_color=self.no_color,
+                stop_event=self._stop,
+            )
+            source_pages = list(self._crawl_page_bodies)
+            if not source_pages and self._initial_base_resp is not None:
+                source_pages = [(self.url, getattr(self._initial_base_resp, "text", "") or "")]
+            prober.run(probe_dirs, source_pages=source_pages)
+
+        # PHASE 2b — List-dir (--list-dir explicit HEAD verification)
+        if self.list_dir and not self._stop.is_set() and self.directory_listings:
+            b_yel = "" if self.no_color else (Fore.YELLOW + Style.BRIGHT)
+            s_rst = "" if self.no_color else Style.RESET_ALL
+            tqdm.write(
+                f"{b_yel}\n  [LIST-DIR] Enumerating {len(self.directory_listings)} open listing(s)...{s_rst}"
+            )
+            for listing_url in sorted(self.directory_listings):
+                if self._stop.is_set():
+                    break
+                listing = self.directory_listings[listing_url]
+                enumerate_listing_entries(
+                    listing,
+                    lambda m, u: self.http_client.request(m, u),
+                    threads=self.threads,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    on_result=lambda r, line: (
+                        self._record_and_print_result(r, print_line=False),
+                        tqdm.write(line),
+                        self._log(line),
+                    ),
+                )
+
+        # PHASE 2c — Parameter mining
+        if self.param_mine and not self._stop.is_set():
+            mine_targets = sorted(
+                {
+                    r.url
+                    for r in self.results
+                    if 200 <= r.status < 300
+                    and r.url.rsplit(".", 1)[-1].lower()
+                    not in {"css", "js", "png", "jpg", "jpeg", "gif", "ico", "svg", "woff", "woff2", "ttf", "map"}
+                }
+            )
+            if self.url not in mine_targets:
+                mine_targets = [self.url] + mine_targets
+            mine_params(
+                urls=mine_targets,
+                results=self.results,
+                discovered_words=self.discovered_words,
+                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                no_progress=self.no_progress,
+                no_color=self.no_color,
+                stop_event=self._stop,
+                on_result=lambda r, line: (self._record_and_print_result(r, print_line=False), self._log(line)),
+            )
+
+        # PHASE 3 — 403 Bypass
+        if self.bypass_403 and not self._stop.is_set() and self._pending_bypass:
+            yel = "" if self.no_color else Fore.YELLOW
+            tqdm.write(f"{yel}\n  [403 BYPASS] Running on {len(self._pending_bypass)} forbidden URLs...{rst}")
+            for base, path in self._pending_bypass:
+                if self._stop.is_set():
+                    break
+                run_bypass_for_target(
+                    base=base,
+                    path=path,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                    should_filter_fn=self._should_filter,
+                    threads=self.threads,
+                    verbose=self.verbose,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                )
+        self._pending_bypass.clear()
+
+        # PHASE 4 — Secret extraction
+        if self.do_extract_secrets:
+            run_secrets_pass(
+                pending_secret_urls=self._pending_secret_urls,
+                all_secrets=self.all_secrets,
+                no_color=self.no_color,
+                stop_event=self._stop,
+                on_log=self._log,
+            )
+            if not self._stop.is_set():
+                run_secrets_crawl(
+                    results=self.results,
+                    all_secrets=self.all_secrets,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                    threads=self.threads,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                )
+
+        # PHASE 5 — Wayback Machine
+        if (self.wayback or self.wayback_all) and not self._stop.is_set():
+            run_wayback(
+                target_url=self.url,
+                session=session,
+                results=self.results,
+                all_secrets=self.all_secrets,
+                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                should_filter_fn=self._should_filter,
+                wayback_all=self.wayback_all,
+                wayback_output=self.wayback_output,
+                wayback_filter_status=self.wayback_filter_status,
+                do_extract_secrets=self.do_extract_secrets,
+                threads=self.threads,
+                no_progress=self.no_progress,
+                no_color=self.no_color,
+                debug=self.debug,
+                stop_event=self._stop,
+                on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
+                on_bypass_target=lambda base, p: run_bypass_for_target(
+                    base=base,
+                    path=p,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+                    should_filter_fn=self._should_filter,
+                    threads=self.threads,
+                    verbose=self.verbose,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                ),
+            )
+
+        if self.save_state_file:
+            self._save_checkpoint(self.save_state_file)
+
+        self._print_summary()
+        return self.results
+
+    def _log(self, text: str) -> None:
+        if self.logfile and text:
+            with self._lock:
+                with open(self.logfile, "a", encoding="utf-8") as f:
+                    f.write(text + "\n")
+
+    def _divider(self, char: str = "═", width: Optional[int] = None) -> None:
+        tqdm.write(divider(char=char, width=width, color=Fore.CYAN, no_color=self.no_color))
+
+    def _print_header(self) -> None:
+        self._divider()
+        nc = self.no_color
+
+        def col(s: str, clr: str) -> str:
+            return s if nc else (clr + s + Fore.RESET)
+
+        def bold(s: str) -> str:
+            return s if nc else (Style.BRIGHT + s + Style.RESET_ALL)
+
+        info: List[Tuple[str, str]] = [
+            ("Target URL", self.url),
+            ("Wordlist", str(self.wordfile)),
+            ("Threads", str(self.threads)),
+            ("Extensions", ",".join(e.lstrip(".") for e in self.exts if e) or "(none)"),
+            ("Status Codes", ",".join(map(str, self.codes))),
+            ("Blacklist", ",".join(map(str, self.blacklist_codes))),
+            ("Method", self.methods),
+            ("User-Agent", (self.user_agent[:55] + "...") if len(self.user_agent) > 55 else self.user_agent),
+            ("Timeout", f"{self.timeout}s"),
+            ("Follow Redir", "YES" if self.follow_redirect else "no"),
+            (
+                "Recursion",
+                f"SMART (depth={self.depth})"
+                if (not self.no_recursion and self.smart_recurse)
+                else f"FULL (depth={self.depth})"
+                if not self.no_recursion
+                else "OFF",
+            ),
+            ("Crawl", "ON" if self.crawl else "OFF"),
+            ("403 Bypass", "ON" if self.bypass_403 else "OFF"),
+            ("Wayback", "ON" if (self.wayback or self.wayback_only) else "OFF"),
+            ("Probe", "ON" if self.probe else "OFF"),
+            ("Secrets", "ON" if self.do_extract_secrets else "OFF"),
+        ]
+        if self.crawl_paths:
+            info.append(("Crawl Paths", ", ".join(self.crawl_paths)))
+        if self.probe_paths:
+            info.append(("Probe Paths", ", ".join(self.probe_paths)))
+        if self.case_sensitive_paths:
+            info.append(("Path Case", "CASE-SENSITIVE"))
+
+        for k, v in info:
+            tqdm.write(f"  {col(k.ljust(16), Fore.CYAN)}  {bold(v)}")
+
+        total_reqs = len(self.wordlist) * len(self.exts)
+        assumed_rps = max(self.threads * 0.8, 1)
+        eta_secs = total_reqs / assumed_rps
+        eta_str = (
+            f"~{eta_secs:.0f}s"
+            if eta_secs < 60
+            else f"~{eta_secs/60:.1f}m"
+            if eta_secs < 3600
+            else f"~{eta_secs/3600:.1f}h"
+        )
+        tqdm.write(f"  {col('ETA', Fore.CYAN).ljust(16 if nc else 24)}  {total_reqs} requests  {col(eta_str, Fore.YELLOW)}")
+        self._divider()
+
+    def _print_summary(self) -> None:
+        elapsed = max(0.0, time.perf_counter() - self.start_time) if self.start_time else 0.0
+        self._divider()
+        by_status: Dict[int, List[ScanResult]] = defaultdict(list)
+        for r in self.results:
+            by_status[r.status].append(r)
+
+        cyn_b = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+        rst_all = "" if self.no_color else Style.RESET_ALL
+        tqdm.write(f"{cyn_b}\n  ╔══ SUMMARY ══╗{rst_all}")
+        for status in sorted(by_status):
+            urls = by_status[status]
+            label = "INDEX" if status == 0 else colorize_status(status, no_color=self.no_color)
+            tqdm.write(f"  ║  {label} : {len(urls)} result(s)")
+            if self.verbose >= 1:
+                for r in urls:
+                    tqdm.write(f"  ║    {r.url}")
+        tqdm.write(f"  ╚{'═'*13}╝")
+
+        if self.all_secrets:
+            seen_final: Set[str] = set()
+            uniq_secrets: List[Dict[str, Any]] = []
+            for s in self.all_secrets:
+                key = s["type"] + "|" + s["value"][:80]
+                if key not in seen_final:
+                    seen_final.add(key)
+                    uniq_secrets.append(s)
+            self.all_secrets = uniq_secrets
+            red_b = "" if self.no_color else (Fore.RED + Style.BRIGHT)
+            red = "" if self.no_color else Fore.RED
+            yel = "" if self.no_color else Fore.YELLOW
+            rst = "" if self.no_color else Fore.RESET
+            tqdm.write(f"{red_b}\n  ⚡ {len(uniq_secrets)} UNIQUE SECRET(S) FOUND:{rst_all}")
+            for s in uniq_secrets:
+                tqdm.write(f"{red}    [{s['type']}] {s['value'][:120]}{rst}")
+                tqdm.write(f"{yel}      → {s['url']}{rst}")
+
+        tqdm.write(f"\n  Total: {len(self.results)} results  |  Time: {elapsed:.2f}s")
+        yel = "" if self.no_color else Fore.YELLOW
+        grn = "" if self.no_color else Fore.GREEN
+        rst = "" if self.no_color else Fore.RESET
+        if self._throttled:
+            tqdm.write(f"{yel}  [THROTTLE] Thread count was reduced (ended at {self._current_threads}/{self.threads}){rst}")
+        if self._timeout_count > 0:
+            tqdm.write(f"{yel}  [!] {self._timeout_count} timeouts. Try --timeout {self.timeout*2} or --rate-limit 50{rst}")
+        self._divider()
+
+        if self.logfile and self.output_json:
+            json_path = re.sub(r"\.txt$", ".json", self.logfile) if self.logfile.endswith(".txt") else self.logfile + ".json"
+            data = {
+                "meta": {
+                    "url": self.url,
+                    "elapsed": elapsed,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "version": "4.3",
+                },
+                "results": [r.to_dict() for r in self.results],
+                "secrets": self.all_secrets,
+            }
+            Path(json_path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tqdm.write(f"{grn}  [JSON] Saved → {json_path}{rst}")
+
+        if self.output_jsonl:
+            write_jsonl_results(self.output_jsonl, self.results)
+            tqdm.write(f"{grn}  [JSONL] Saved → {self.output_jsonl}{rst}")
+
+        if self.output_csv:
+            write_csv_results(self.output_csv, self.results)
+            tqdm.write(f"{grn}  [CSV] Saved → {self.output_csv}{rst}")

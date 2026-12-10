@@ -1,0 +1,5 @@
+include LICENSE README.md CHANGELOG.md requirements.txt PathPlunderer.py
+recursive-include Wordlists *.txt
+recursive-include pathplunderer *.py
+prune backup_v4.2
+prune tests
