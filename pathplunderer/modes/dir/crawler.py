@@ -78,6 +78,9 @@ class RecursiveCrawler:
         crawled_page_bodies: Optional[List[Tuple[str, str]]] = None,
         no_color: bool = False,
         stop_event: Optional[threading.Event] = None,
+        cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
+        interrupt_poll: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.base_url = base_url if base_url.endswith("/") else base_url + "/"
         self.registry = registry
@@ -105,6 +108,9 @@ class RecursiveCrawler:
         self.crawled_page_bodies = crawled_page_bodies if crawled_page_bodies is not None else []
         self.no_color = no_color
         self._stop = stop_event or threading.Event()
+        self._cancel = cancel_event
+        self._pause = pause_event
+        self._interrupt_poll = interrupt_poll
 
         self._lock = threading.Lock()
         self._pages_crawled = 0
@@ -113,11 +119,22 @@ class RecursiveCrawler:
         self._queued_keys: Set[str] = set()
         self._host_sem = threading.Semaphore(self.threads)
 
+    def _is_aborted(self) -> bool:
+        return self._stop.is_set() or (self._cancel is not None and self._cancel.is_set())
+
+    def _wait_until_resumed(self) -> bool:
+        while not self._is_aborted():
+            if self._pause is not None and not self._pause.is_set():
+                self._pause.wait(0.05)
+                continue
+            return True
+        return False
+
     def _is_dont_scan(self, url: str) -> bool:
         return any(pat in url for pat in self.dont_scan)
 
     def _enqueue_task(self, task: CrawlTask) -> bool:
-        if self._stop.is_set():
+        if self._is_aborted():
             return False
         if self.max_depth > 0 and task.depth > self.max_depth:
             return False
@@ -203,7 +220,7 @@ class RecursiveCrawler:
             self.on_result(res)
 
     def _process_task(self, task: CrawlTask) -> None:
-        if self._stop.is_set():
+        if not self._wait_until_resumed():
             return
 
         # Sensitive files: HEAD-check, report, never parse body
@@ -355,7 +372,7 @@ class RecursiveCrawler:
 
         # Immediately expand discovered links with source context + --crawl-path contexts and queue
         for resolved_lnk, raw_ref in link_refs:
-            if self._stop.is_set():
+            if self._is_aborted():
                 break
             self._record_word_and_ext_signals(resolved_lnk)
 
@@ -401,7 +418,9 @@ class RecursiveCrawler:
 
         def _worker() -> None:
             nonlocal active_workers
-            while not self._stop.is_set():
+            while not self._is_aborted():
+                if not self._wait_until_resumed():
+                    return
                 try:
                     task = self._work_queue.get(timeout=0.05)
                 except queue.Empty:
@@ -413,7 +432,8 @@ class RecursiveCrawler:
                 with active_lock:
                     active_workers += 1
                 try:
-                    self._process_task(task)
+                    if self._wait_until_resumed():
+                        self._process_task(task)
                 finally:
                     with active_lock:
                         active_workers -= 1
@@ -422,8 +442,12 @@ class RecursiveCrawler:
         workers = [threading.Thread(target=_worker, daemon=True) for _ in range(self.threads)]
         for t in workers:
             t.start()
-        while any(t.is_alive() for t in workers):
-            for t in workers:
-                t.join(timeout=0.1)
-            if self._stop.is_set():
+        while True:
+            if self._interrupt_poll is not None:
+                self._interrupt_poll()
+            if self._is_aborted():
                 break
+            alive = [t for t in workers if t.is_alive()]
+            if not alive:
+                break
+            alive[0].join(timeout=0.05)

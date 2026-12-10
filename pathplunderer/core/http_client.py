@@ -229,6 +229,7 @@ class HttpClient:
         no_error: bool = False,
         no_color: bool = False,
         stop_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
         max_retry_after: float = DEFAULT_MAX_RETRY_AFTER,
     ) -> None:
         self.session_factory = session_factory
@@ -247,8 +248,33 @@ class HttpClient:
         self.no_error = no_error
         self.no_color = no_color
         self._stop = stop_event or threading.Event()
+        self._pause = pause_event
         self.max_retry_after = max_retry_after
         self._tls = threading.local()
+
+    def _is_aborted(self, cancel_event: Optional[threading.Event] = None) -> bool:
+        return self._stop.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _wait_if_paused(self, cancel_event: Optional[threading.Event] = None) -> bool:
+        """Block while paused; return True if safe to proceed, False if stopped/cancelled."""
+        while True:
+            if self._is_aborted(cancel_event):
+                return False
+            if self._pause is not None and not self._pause.is_set():
+                self._pause.wait(0.05)
+                continue
+            return True
+
+    def _interruptible_sleep(self, seconds: float, cancel_event: Optional[threading.Event] = None) -> bool:
+        """Sleep up to ``seconds`` in short slices while honoring pause and cancellation."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if not self._wait_if_paused(cancel_event):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, 0.05))
 
     def get_session(self) -> Any:
         """Return a thread-local requests.Session instance."""
@@ -271,12 +297,13 @@ class HttpClient:
         data: Any = None,
         session: Any = None,
         allow_redirects: Optional[bool] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Any:
         """Execute HTTP request with rate limiting, Retry-After handling, and bounded reads."""
         require_requests()
         if any(skip in url for skip in self.dont_scan):
             return None
-        if self._stop.is_set():
+        if not self._wait_if_paused(cancel_event):
             return None
 
         target_url = url
@@ -294,12 +321,15 @@ class HttpClient:
         attempt = 0
 
         while attempt < attempts:
-            if self._stop.is_set():
+            if not self._wait_if_paused(cancel_event):
                 return None
             try:
-                self.rate_limiter.acquire()
-                if self.delay > 0:
-                    time.sleep(self.delay)
+                if self.rate_limiter.acquire(cancel_event=cancel_event) is False:
+                    return None
+                if self.delay > 0 and not self._interruptible_sleep(self.delay, cancel_event):
+                    return None
+                if not self._wait_if_paused(cancel_event):
+                    return None
 
                 use_stream = self.response_size_limit > 0
                 try:
@@ -323,6 +353,14 @@ class HttpClient:
                         allow_redirects=redirects,
                     )
 
+                if not self._wait_if_paused(cancel_event):
+                    if resp is not None and hasattr(resp, "close"):
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                    return None
+
                 if use_stream and resp is not None:
                     resp = enforce_response_limit(resp, self.response_size_limit)
 
@@ -342,13 +380,15 @@ class HttpClient:
                         tqdm.write(
                             f"{col}  [BACKOFF] HTTP {resp.status_code} on {target_url} — waiting {wait_s:.2f}s{rst}"
                         )
-                    if wait_s > 0:
-                        time.sleep(min(wait_s, self.max_retry_after))
+                    if wait_s > 0 and not self._interruptible_sleep(min(wait_s, self.max_retry_after), cancel_event):
+                        return None
                     continue
 
                 return resp
 
             except requests.exceptions.Timeout:
+                if self._is_aborted(cancel_event):
+                    return None
                 if self.controller is not None:
                     self.controller.record_timeout()
                 if attempt == attempts - 1 and (self.verbose >= 2 or self.debug) and not self.no_error:
@@ -357,6 +397,8 @@ class HttpClient:
                     tqdm.write(f"{col}  [TIMEOUT] {target_url}{rst}")
                 attempt += 1
             except requests.exceptions.ConnectionError:
+                if self._is_aborted(cancel_event):
+                    return None
                 if self.controller is not None:
                     self.controller.record_error()
                 if attempt == attempts - 1 and (self.verbose >= 2 or self.debug) and not self.no_error:
@@ -365,6 +407,8 @@ class HttpClient:
                     tqdm.write(f"{col}  [CONN_ERR] {target_url}{rst}")
                 attempt += 1
             except Exception as exc:
+                if self._is_aborted(cancel_event):
+                    return None
                 if self.controller is not None:
                     self.controller.record_error()
                 if self.debug and not self.no_error:

@@ -21,10 +21,11 @@ All notable changes to PathPlunderer are documented in this file.
 - **Directory Listing Detection Without Uncontrolled Crawling**: Separated listing detection, HTML entry parsing, and crawling so visible files and subdirectories are recorded passively without issuing per-item HTTP requests unless `--list-dir` is enabled.
 - **Live Queue-Based Recursive Crawler**: Replaced the 2-pass batch crawler with a controlled concurrent queue that schedules newly discovered nested endpoints immediately, preserves query strings and source-page metadata, prevents cycles and redirect loops, enforces depth/page/request/response-size safety caps, and handles HTTP `429`/`503` `Retry-After` backoff.
 - **Soft-404, Wildcard & Adaptive Request Management**: Added multi-probe wildcard/soft-404/catch-all redirect calibration and `Retry-After` + timeout backoff with gradual recovery.
+- **Interactive Ctrl+C Scan Control**: Pressing `Ctrl+C` during `dir` mode pauses active worker threads and prompts whether to `[s]` skip the current directory/phase and move to the next queued directory, `[q]` stop the scan completely (saving checkpoints/outputs/summary), or `[c]` continue scanning cleanly; pressing `Ctrl+C` twice aborts immediately.
 - **Exports & Checkpoints**: Added `--jsonl`, `--csv`, `--save-state`, `--resume`, and wired `--no-status`, `--resp-limit`, `--replay-proxy`, and `--no-error`.
 
 ### Bug Fixes Across Modes
-- **dir**: Fixed `urljoin` double-path corruption on root-relative redirect `Location` headers; fixed `extract_links` flattening relative URLs to domain root, stripping query strings, and prefix-matching origins; fixed `generate_bypass_paths` loop/else indentation bug.
+- **dir**: Fixed `urljoin` double-path corruption on root-relative redirect `Location` headers; fixed `extract_links` flattening relative URLs to domain root, stripping query strings, and prefix-matching origins; fixed `generate_bypass_paths` loop/else indentation bug; preserved prefetched `301`/`302` redirect directory responses and unrequested child links across skipped ancestor crawls.
 - **subdomain**: Wired `--protocol udp|tcp` into `dnspython` resolution, added IPv6/IP resolver validation, suppressed duplicate wordlist entries, and honored `--no-color` / `--no-error`.
 - **vhost**: Fixed `--url-file2` destination collision with `--url-file`, switched to thread-local `requests.Session`, and wired `--force` for baseline failures.
 - **fuzz**: Enabled `FUZZ` substitution in headers (`-H`) and cookies (`-c`), preserved path slashes during URL path fuzzing (fixing `Wordlists/api-endpoints.txt` patterns), and switched to thread-local sessions.
@@ -33,7 +34,7 @@ All notable changes to PathPlunderer are documented in this file.
 - **CLI & Help**: Fixed ANSI escape-sequence width miscalculation in `PPHelpFormatter` so all six mode help menus align uniformly, and completed missing `fuzz` help descriptions.
 
 ### Testing
-- Added a full `pytest` suite (`tests/`) covering URL utilities, smart recursion, recursive crawling, crawl/probe path contexts, directory listings, CLI compatibility matrix and local-fixture validation across all six modes, reliability edge cases, missing optional dependencies, and safe self-update behavior.
+- Added a 65-test `pytest` suite (`tests/`) covering URL utilities, smart recursion, recursive crawling, crawl/probe path contexts, directory listings, interactive `Ctrl+C` skip/stop/continue controls, CLI compatibility matrix and local-fixture validation across all six modes, reliability edge cases, missing optional dependencies, and safe self-update behavior.
 
 ## [4.2] - Previous Release
 - Single-file PathPlunderer with `dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, and `xmlrpc` modes, smart recursion, 403 bypass, parameter mining, deep secrets crawl, WordPress detection, and Wayback integration.

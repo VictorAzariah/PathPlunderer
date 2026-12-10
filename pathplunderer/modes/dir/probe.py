@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -22,6 +22,7 @@ from ...core.url_utils import (
 from ...output import Fore, ScanResult, tqdm
 from .endpoint_discovery import extract_link_references
 from .filtering import ResponseFilter
+from .interrupt import drain_futures_interruptible
 
 
 class ProbeRunner:
@@ -42,6 +43,9 @@ class ProbeRunner:
         all_secrets: Optional[List[Dict[str, Any]]] = None,
         no_color: bool = False,
         stop_event: Optional[threading.Event] = None,
+        cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
+        interrupt_poll: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.base_url = base_url if base_url.endswith("/") else base_url + "/"
         self.registry = registry
@@ -55,6 +59,20 @@ class ProbeRunner:
         self.all_secrets = all_secrets if all_secrets is not None else []
         self.no_color = no_color
         self._stop = stop_event or threading.Event()
+        self._cancel = cancel_event
+        self._pause = pause_event
+        self._interrupt_poll = interrupt_poll
+
+    def _is_aborted(self) -> bool:
+        return self._stop.is_set() or (self._cancel is not None and self._cancel.is_set())
+
+    def _wait_until_resumed(self) -> bool:
+        while not self._is_aborted():
+            if self._pause is not None and not self._pause.is_set():
+                self._pause.wait(0.05)
+                continue
+            return True
+        return False
 
     def build_probe_targets(
         self,
@@ -149,12 +167,12 @@ class ProbeRunner:
 
         def _probe_one(url: str, src_page: str, ctx_label: str) -> None:
             nonlocal found
-            if self._stop.is_set():
+            if not self._wait_until_resumed():
                 return
             if not self.registry.try_claim_request(url):
                 return
             resp = self.request_fn("GET", url)
-            if resp is None:
+            if resp is None or self._is_aborted():
                 return
             sc = resp.status_code
             if sc in (404, 400, 410):
@@ -197,15 +215,20 @@ class ProbeRunner:
                     for s in secrets:
                         tqdm.write(f"{red}    [{s['type']}] {s['value'][:120]}{rst}")
 
-        with ThreadPoolExecutor(max_workers=self.threads) as ex:
+        ex = ThreadPoolExecutor(max_workers=self.threads)
+        try:
             futs = [ex.submit(_probe_one, u, src, lbl) for u, src, lbl in targets]
-            for fut in as_completed(futs):
-                if self._stop.is_set():
-                    break
-                try:
-                    fut.result()
-                except Exception:
-                    pass
+            drain_futures_interruptible(
+                futs,
+                stop_event=self._stop,
+                cancel_event=self._cancel,
+                interrupt_poll=self._interrupt_poll,
+            )
+        finally:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
 
         tqdm.write(
             f"{cyn}  [PROBE] Done — {found} finding(s) across {dir_cnt} context"

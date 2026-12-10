@@ -228,6 +228,11 @@ class RecursionManager:
         with self._lock:
             return bool(self._queue)
 
+    def pending_count(self) -> int:
+        """Return number of queued directories awaiting scan."""
+        with self._lock:
+            return len(self._queue)
+
     def evaluate_response_for_dirs(
         self,
         *,

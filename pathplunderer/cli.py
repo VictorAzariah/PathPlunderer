@@ -58,6 +58,7 @@ def _build_dir_parser() -> argparse.ArgumentParser:
         f"             --crawl-path /secure --probe-path /admin --case-sensitive-paths{Style.RESET_ALL}\n"
         f"  {Fore.WHITE + Style.DIM}Context: Crawl and probe always keep the original source-page URL context by default;\n"
         f"           --crawl-path and --probe-path independently check extra path prefixes too.{Style.RESET_ALL}\n"
+        f"  {Fore.WHITE + Style.DIM}Ctrl+C:  Press Ctrl+C during dir busting to choose [s]kip dir, [q]uit completely, or [c]ontinue.{Style.RESET_ALL}\n"
     )
 
     p = argparse.ArgumentParser(

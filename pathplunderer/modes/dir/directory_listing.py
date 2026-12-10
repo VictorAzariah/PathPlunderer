@@ -5,13 +5,14 @@ from __future__ import annotations
 import html
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Set
 from urllib.parse import urlparse
 
 from ...core.url_utils import canonicalize_url, resolve_url, same_origin
 from ...output import Fore, ScanResult, tqdm
+from .interrupt import drain_futures_interruptible
 
 _DIR_LISTING_PHRASES = (
     "index of /",
@@ -161,6 +162,9 @@ def enumerate_listing_entries(
     threads: int = 20,
     no_color: bool = False,
     stop_event: Optional[threading.Event] = None,
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
     on_result: Optional[Callable[[ScanResult, str], None]] = None,
 ) -> List[ScanResult]:
     """Explicitly HEAD-check visible entries of an open directory listing (--list-dir)."""
@@ -173,14 +177,28 @@ def enumerate_listing_entries(
 
     results: List[ScanResult] = []
     lock = threading.Lock()
+    stop_ev = stop_event or threading.Event()
+
+    def _aborted() -> bool:
+        return stop_ev.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _wait_resumed() -> bool:
+        while not _aborted():
+            if pause_event is not None and not pause_event.is_set():
+                pause_event.wait(0.05)
+                continue
+            return True
+        return False
 
     def _check_entry(entry: DirectoryListingEntry) -> None:
-        if stop_event and stop_event.is_set():
+        if not _wait_resumed():
             return
         resp = request_fn("HEAD", entry.url)
+        if _aborted():
+            return
         if resp is None or getattr(resp, "status_code", 0) == 405:
             resp = request_fn("GET", entry.url)
-        if resp is None or resp.status_code == 404:
+        if resp is None or resp.status_code == 404 or _aborted():
             return
 
         size = int(resp.headers.get("Content-Length", len(getattr(resp, "content", b"") or b"")) or 0)
@@ -211,14 +229,19 @@ def enumerate_listing_entries(
         else:
             tqdm.write(line)
 
-    with ThreadPoolExecutor(max_workers=max(1, min(threads, 20))) as ex:
+    ex = ThreadPoolExecutor(max_workers=max(1, min(threads, 20)))
+    try:
         futs = [ex.submit(_check_entry, e) for e in listing.entries]
-        for fut in as_completed(futs):
-            if stop_event and stop_event.is_set():
-                break
-            try:
-                fut.result()
-            except Exception:
-                pass
+        drain_futures_interruptible(
+            futs,
+            stop_event=stop_ev,
+            cancel_event=cancel_event,
+            interrupt_poll=interrupt_poll,
+        )
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            ex.shutdown(wait=False)
 
     return results

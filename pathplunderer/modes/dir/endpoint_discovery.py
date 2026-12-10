@@ -7,7 +7,7 @@ import random
 import re
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -15,6 +15,7 @@ from ...constants import BACKUP_EXTS, BYPASS_HEADERS, PARAM_WORDLIST_BUILTIN
 from ...core.response_analyzer import extract_secrets, looks_sensitive
 from ...core.url_utils import canonicalize_url, resolve_url, same_origin
 from ...output import Fore, ScanResult, Style, tqdm
+from .interrupt import drain_futures_interruptible
 
 _HTML_ATTR_RE = re.compile(
     r'\b(?:href|src|action|data-url|data-href|data-src|data-action|data-link|'
@@ -320,6 +321,9 @@ def run_bypass_for_target(
     no_color: bool,
     stop_event: threading.Event,
     on_result: Callable[[ScanResult, str], None],
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
     """Execute 403 bypass variations against a forbidden target URL."""
     yel = "" if no_color else Fore.YELLOW
@@ -333,54 +337,77 @@ def run_bypass_for_target(
     bypass_found = 0
     lock = threading.Lock()
 
+    def _aborted() -> bool:
+        return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _wait_resumed() -> bool:
+        while not _aborted():
+            if pause_event is not None and not pause_event.is_set():
+                pause_event.wait(0.05)
+                continue
+            return True
+        return False
+
     def _try_var(var: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], Any]]:
-        if stop_event.is_set():
+        if not _wait_resumed():
             return None
         resp = request_fn(var["method"], var["url"], headers=var["headers"])
-        if resp is None or should_filter_fn(resp, var["url"]):
+        if resp is None or _aborted() or should_filter_fn(resp, var["url"]):
             return None
         return var, resp
 
-    with ThreadPoolExecutor(max_workers=max(1, min(threads, 40))) as ex:
+    def _on_bypass_item(item: Optional[Tuple[Dict[str, Any], Any]]) -> None:
+        nonlocal bypass_found
+        if item is None:
+            return
+        var, resp = item
+        sc = resp.status_code
+        size = len(getattr(resp, "content", b"") or b"")
+        if sc < 400:
+            with lock:
+                bypass_found += 1
+            hdrs = var["headers"]
+            meth = var["method"]
+            technique = ""
+            if hdrs:
+                k = list(hdrs.keys())[0]
+                v = list(hdrs.values())[0]
+                technique += f"  Header: {k}: {v}"
+            if meth != "GET":
+                technique += f"  Method: {meth}"
+            if not technique:
+                suffix = var["url"][len(base.rstrip("/")):]
+                technique = f"  Path: {suffix}"
+            msg = f"{grn}  [BYPASS ✓] [{sc}] [Size:{size}] {var['url']}{cyn}{technique}{rst}"
+            tqdm.write(msg)
+            res = ScanResult(
+                url=var["url"],
+                status=sc,
+                size=size,
+                method=meth,
+                note=f"403BYPASS {technique.strip()}",
+                discovery_source="bypass_403",
+                tested=True,
+            )
+            on_result(res, f"[BYPASS OK] [{sc}] [Size:{size}] {var['url']} |{technique.strip()}")
+        elif verbose >= 2:
+            tqdm.write(f"{red}  [BYPASS] [{sc}] {var['url']}{rst}")
+
+    ex = ThreadPoolExecutor(max_workers=max(1, min(threads, 40)))
+    try:
         futures = [ex.submit(_try_var, v) for v in variations]
-        for fut in as_completed(futures):
-            if stop_event.is_set():
-                break
-            item = fut.result()
-            if item is None:
-                continue
-            var, resp = item
-            sc = resp.status_code
-            size = len(getattr(resp, "content", b"") or b"")
-            if sc < 400:
-                with lock:
-                    bypass_found += 1
-                hdrs = var["headers"]
-                meth = var["method"]
-                technique = ""
-                if hdrs:
-                    k = list(hdrs.keys())[0]
-                    v = list(hdrs.values())[0]
-                    technique += f"  Header: {k}: {v}"
-                if meth != "GET":
-                    technique += f"  Method: {meth}"
-                if not technique:
-                    suffix = var["url"][len(base.rstrip("/")):]
-                    technique = f"  Path: {suffix}"
-                msg = f"{grn}  [BYPASS ✓] [{sc}] [Size:{size}] {var['url']}{cyn}{technique}{rst}"
-                tqdm.write(msg)
-                res = ScanResult(
-                    url=var["url"],
-                    status=sc,
-                    size=size,
-                    method=meth,
-                    note=f"403BYPASS {technique.strip()}",
-                    discovery_source="bypass_403",
-                    tested=True,
-                )
-                on_result(res, f"[BYPASS OK] [{sc}] [Size:{size}] {var['url']} |{technique.strip()}")
-            elif verbose >= 2:
-                tqdm.write(f"{red}  [BYPASS] [{sc}] {var['url']}{rst}")
+        drain_futures_interruptible(
+            futures,
+            stop_event=stop_event,
+            cancel_event=cancel_event,
+            interrupt_poll=interrupt_poll,
+            on_result=_on_bypass_item,
+        )
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            ex.shutdown(wait=False)
 
     if bypass_found == 0 and verbose >= 1:
         tqdm.write(f"{red}  [403 BYPASS] No bypass found for {base}{path}{rst}")
@@ -399,6 +426,10 @@ def mine_params(
     no_color: bool,
     stop_event: threading.Event,
     on_result: Callable[[ScanResult, str], None],
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
+    set_pbar: Optional[Callable[[Any], None]] = None,
 ) -> int:
     """Discover hidden GET, POST, JSON, and header parameters using Param Miner methodology."""
     if not urls:
@@ -447,10 +478,17 @@ def mine_params(
         return abs(new_size - base_size) / max(base_size, 1)
 
     pbar = tqdm(total=len(urls), desc="  param-mine", unit="url", leave=False) if not no_progress else None
+    if set_pbar and pbar:
+        set_pbar(pbar)
+
+    def _aborted() -> bool:
+        if interrupt_poll:
+            interrupt_poll()
+        return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
 
     try:
         for target_url in urls:
-            if stop_event.is_set():
+            if _aborted():
                 break
             parsed = urlparse(target_url)
             if parsed.path.rsplit(".", 1)[-1].lower() in {
@@ -479,7 +517,7 @@ def mine_params(
             found_headers: List[str] = []
 
             for i in range(0, len(param_candidates), batch_size):
-                if stop_event.is_set():
+                if _aborted():
                     break
                 batch = param_candidates[i : i + batch_size]
                 param_vals = {p: _random_val() for p in batch}
@@ -491,7 +529,7 @@ def mine_params(
                 if _diff_score(base_size, len(resp.content)) < 0.08 and _p_hash(resp.text) == base_hash:
                     continue
                 for p, v in param_vals.items():
-                    if stop_event.is_set():
+                    if _aborted():
                         break
                     confirm_url = target_url + ("&" if "?" in target_url else "?") + f"{p}={v}&__cb={_random_val()}"
                     cr = request_fn("GET", confirm_url)
@@ -502,6 +540,8 @@ def mine_params(
                     if diff >= 0.08 or reflected:
                         found_get.append(f"{p}{' ⚑ reflected' if reflected else ''}")
 
+            if _aborted():
+                break
             post_base = request_fn(
                 "POST",
                 target_url,
@@ -512,7 +552,7 @@ def mine_params(
                 pb_size = len(post_base.content)
                 pb_hash = _p_hash(post_base.text)
                 for i in range(0, len(param_candidates), batch_size):
-                    if stop_event.is_set():
+                    if _aborted():
                         break
                     batch = param_candidates[i : i + batch_size]
                     param_vals = {p: _random_val() for p in batch}
@@ -528,7 +568,7 @@ def mine_params(
                     if _diff_score(pb_size, len(resp.content)) < 0.08 and _p_hash(resp.text) == pb_hash:
                         continue
                     for p, v in param_vals.items():
-                        if stop_event.is_set():
+                        if _aborted():
                             break
                         cr = request_fn(
                             "POST",
@@ -543,6 +583,8 @@ def mine_params(
                         if diff >= 0.08 or reflected:
                             found_post.append(f"{p}{' ⚑ reflected' if reflected else ''}")
 
+            if _aborted():
+                break
             json_base = request_fn(
                 "POST",
                 target_url,
@@ -553,7 +595,7 @@ def mine_params(
                 jb_size = len(json_base.content)
                 jb_hash = _p_hash(json_base.text)
                 for i in range(0, len(param_candidates), batch_size):
-                    if stop_event.is_set():
+                    if _aborted():
                         break
                     batch = param_candidates[i : i + batch_size]
                     param_vals = {p: _random_val() for p in batch}
@@ -569,7 +611,7 @@ def mine_params(
                     if _diff_score(jb_size, len(resp.content)) < 0.08 and _p_hash(resp.text) == jb_hash:
                         continue
                     for p, v in param_vals.items():
-                        if stop_event.is_set():
+                        if _aborted():
                             break
                         cr = request_fn(
                             "POST",
@@ -585,7 +627,7 @@ def mine_params(
                             found_json.append(f"{p}{' ⚑ reflected' if reflected else ''}")
 
             for hdr in header_candidates:
-                if stop_event.is_set():
+                if _aborted():
                     break
                 v = _random_val()
                 resp = request_fn("GET", target_url, headers={hdr: v})
@@ -667,6 +709,8 @@ def mine_params(
                     )
                     total_found += 1
     finally:
+        if set_pbar:
+            set_pbar(None)
         if pbar:
             pbar.close()
 
@@ -681,6 +725,8 @@ def run_secrets_pass(
     no_color: bool,
     stop_event: threading.Event,
     on_log: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
     """Scan buffered responses for leaked secret patterns."""
     if not pending_secret_urls:
@@ -696,7 +742,9 @@ def run_secrets_pass(
     seen = {s["type"] + "|" + s["value"][:80] for s in all_secrets}
 
     for url, body in pending_secret_urls:
-        if stop_event.is_set():
+        if interrupt_poll:
+            interrupt_poll()
+        if stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
             break
         for s in extract_secrets(url, body):
             key = s["type"] + "|" + s["value"][:80]
@@ -725,6 +773,9 @@ def run_secrets_crawl(
     threads: int,
     no_color: bool,
     stop_event: threading.Event,
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
     """Deep-crawl discovered URLs and linked JS/config files for additional secrets."""
     interesting = [r for r in results if 0 < r.status < 400 and "BYPASS" not in r.note]
@@ -743,12 +794,23 @@ def run_secrets_crawl(
     lock = threading.Lock()
     visited_links: Set[str] = set()
 
+    def _aborted() -> bool:
+        return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _wait_resumed() -> bool:
+        while not _aborted():
+            if pause_event is not None and not pause_event.is_set():
+                pause_event.wait(0.05)
+                continue
+            return True
+        return False
+
     def _crawl_and_scan(result: ScanResult) -> None:
         nonlocal found_count
-        if stop_event.is_set():
+        if not _wait_resumed():
             return
         resp = request_fn("GET", result.url)
-        if resp is None or resp.status_code >= 400:
+        if resp is None or resp.status_code >= 400 or _aborted():
             return
         links = extract_links(result.url, resp.text, same_origin_only=False)
         for s in extract_secrets(result.url, resp.text):
@@ -762,7 +824,7 @@ def run_secrets_crawl(
                     tqdm.write(f"{yel}    URL: {result.url}{rst}")
 
         for link in links:
-            if stop_event.is_set():
+            if not _wait_resumed():
                 break
             path_part = urlparse(link).path.lower()
             if any(path_part.endswith(ext) for ext in (".js", ".json", ".env", ".config", ".yaml", ".yml", ".xml", ".ts")):
@@ -782,15 +844,20 @@ def run_secrets_crawl(
                                 tqdm.write(f"{red}  [SECRET-CRAWL] [{s['type']}] {s['value'][:120]}{rst}")
                                 tqdm.write(f"{yel}    Found at: {link}{rst}")
 
-    with ThreadPoolExecutor(max_workers=max(1, min(threads, 20))) as ex:
+    ex = ThreadPoolExecutor(max_workers=max(1, min(threads, 20)))
+    try:
         futs = [ex.submit(_crawl_and_scan, r) for r in interesting]
-        for fut in as_completed(futs):
-            if stop_event.is_set():
-                break
-            try:
-                fut.result()
-            except Exception:
-                pass
+        drain_futures_interruptible(
+            futs,
+            stop_event=stop_event,
+            cancel_event=cancel_event,
+            interrupt_poll=interrupt_poll,
+        )
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            ex.shutdown(wait=False)
 
     if found_count:
         tqdm.write(f"{red}  [SECRETS-CRAWL] {found_count} additional secrets found!{rst}")
@@ -818,6 +885,10 @@ def run_wayback(
     stop_event: threading.Event,
     on_result: Callable[[ScanResult], None],
     on_bypass_target: Callable[[str, str], None],
+    cancel_event: Optional[threading.Event] = None,
+    pause_event: Optional[threading.Event] = None,
+    interrupt_poll: Optional[Callable[[], Any]] = None,
+    set_pbar: Optional[Callable[[Any], None]] = None,
 ) -> None:
     """Query Wayback Machine CDX API for historical URLs."""
     mag = "" if no_color else Fore.MAGENTA
@@ -874,7 +945,9 @@ def run_wayback(
         if wayback_all:
             tqdm.write(f"{mag}  [WAYBACK] Dumping all {len(unique_urls)} archived URLs...{rst}")
             for wb_url in unique_urls:
-                if stop_event.is_set():
+                if interrupt_poll:
+                    interrupt_poll()
+                if stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
                     break
                 sensitive, reason = looks_sensitive(wb_url)
                 col = "" if no_color else (Fore.RED if sensitive else Fore.WHITE)
@@ -889,14 +962,25 @@ def run_wayback(
                 return
 
             pbar = tqdm(total=len(sensitive_urls), desc="  wayback", leave=False) if not no_progress else None
+            if set_pbar and pbar:
+                set_pbar(pbar)
+
+            def _aborted() -> bool:
+                return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+            def _wait_resumed() -> bool:
+                while not _aborted():
+                    if pause_event is not None and not pause_event.is_set():
+                        pause_event.wait(0.05)
+                        continue
+                    return True
+                return False
 
             def _check_sensitive(wb_url: str, sens_reason: str) -> None:
-                if stop_event.is_set():
+                if not _wait_resumed():
                     return
                 resp = request_fn("GET", wb_url)
-                if pbar:
-                    pbar.update(1)
-                if resp is None:
+                if resp is None or _aborted():
                     return
                 sc = resp.status_code
                 size = len(getattr(resp, "content", b"") or b"")
@@ -938,22 +1022,27 @@ def run_wayback(
                                 all_secrets.extend(r2.secrets)
                     on_result(r2)
 
+            ex2 = ThreadPoolExecutor(max_workers=max(1, min(threads, 50)))
             try:
-                ex2 = ThreadPoolExecutor(max_workers=max(1, min(threads, 50)))
                 futs2 = [ex2.submit(_check_sensitive, u, reason) for u, reason in sensitive_urls]
-                for f in as_completed(futs2):
-                    if stop_event.is_set():
-                        break
-                    try:
-                        f.result()
-                    except Exception:
-                        pass
+                drain_futures_interruptible(
+                    futs2,
+                    stop_event=stop_event,
+                    cancel_event=cancel_event,
+                    interrupt_poll=interrupt_poll,
+                    pbar=pbar,
+                )
             finally:
-                ex2.shutdown(wait=False)
+                if set_pbar:
+                    set_pbar(None)
+                try:
+                    ex2.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex2.shutdown(wait=False)
                 if pbar:
                     pbar.close()
 
-            if wayback_403_hits and not stop_event.is_set() and sys.stdin.isatty():
+            if wayback_403_hits and not _aborted() and sys.stdin.isatty():
                 tqdm.write(f"{yel}\n  [WAYBACK] {len(wayback_403_hits)} URL(s) returned 403 Forbidden.{rst}")
                 tqdm.write(f"{cyn}\n  Run 403 bypass on {len(wayback_403_hits)} URL(s)? [y/N] → {rst}", end="")
                 try:
@@ -962,7 +1051,9 @@ def run_wayback(
                     ans = "n"
                 if ans in ("y", "yes"):
                     for u403 in wayback_403_hits:
-                        if stop_event.is_set():
+                        if interrupt_poll:
+                            interrupt_poll()
+                        if _aborted():
                             break
                         p403 = urlparse(u403)
                         on_bypass_target(f"{p403.scheme}://{p403.netloc}", p403.path)

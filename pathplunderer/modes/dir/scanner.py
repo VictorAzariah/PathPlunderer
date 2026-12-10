@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from random import choice
@@ -42,7 +42,14 @@ from ...core.response_analyzer import (
     extract_secrets,
     lister,
 )
-from ...core.url_utils import canonicalize_url, normalize_context_path, resolve_url, same_origin, url_extension
+from ...core.url_utils import (
+    canonicalize_url,
+    expand_url_with_context_paths,
+    normalize_context_path,
+    resolve_url,
+    same_origin,
+    url_extension,
+)
 from ...core.validators import validate_regex
 from ...output import (
     Fore,
@@ -63,6 +70,7 @@ from .directory_listing import (
     parse_directory_listing,
 )
 from .endpoint_discovery import (
+    extract_link_references,
     extract_links,
     mine_params,
     run_bypass_for_target,
@@ -71,6 +79,7 @@ from .endpoint_discovery import (
     run_wayback,
 )
 from .filtering import ResponseFilter
+from .interrupt import InterruptController
 from .probe import ProbeRunner
 from .recursion import RecursionManager
 
@@ -180,6 +189,7 @@ class PathPlunderer:
         output_csv: Optional[str] = None,
         save_state_file: Optional[str] = None,
         resume_state_file: Optional[str] = None,
+        interrupt_prompt: Optional[Callable[[str, str, int], str]] = None,
     ) -> None:
         # ── Wordlist loading ──
         self.wordlist: List[str] = []
@@ -261,7 +271,10 @@ class PathPlunderer:
         self.max_crawl_requests = max_crawl_requests
         self.max_redirects = max_redirects
 
-        self.rate_limiter = RateLimiter(rate_limit)
+        self._stop = threading.Event()
+        self._pause = threading.Event()
+        self._pause.set()
+        self.rate_limiter = RateLimiter(rate_limit, stop_event=self._stop, pause_event=self._pause)
         self.delay = delay
         self.retry = retry
         self.retry_attempts = retry_attempts
@@ -328,11 +341,11 @@ class PathPlunderer:
         self._print_lock = threading.Lock()
         self.auth: Any = None
         self.start_time = 0.0
-        self._stop = threading.Event()
         self._pending_secret_urls: List[Tuple[str, str]] = []
         self._pending_bypass: List[Tuple[str, str]] = []
         self._crawl_page_bodies: List[Tuple[str, str]] = []
         self._dir_prefetched_resps: List[Tuple[str, Any, str]] = []
+        self._prefetched_by_key: Dict[str, Any] = {}
         self._initial_base_resp: Any = None
 
         self.registry = DeduplicationRegistry(case_sensitive_paths=self.case_sensitive_paths)
@@ -344,6 +357,13 @@ class PathPlunderer:
             case_sensitive_paths=self.case_sensitive_paths,
             dont_scan=self.dont_scan,
             debug_recursion=self.debug_recursion,
+            no_color=self.no_color,
+        )
+        self._interrupt = InterruptController(
+            stop_event=self._stop,
+            resume_event=self._pause,
+            remaining_dirs_fn=self.recursion_manager.pending_count,
+            prompt_fn=interrupt_prompt,
             no_color=self.no_color,
         )
         self.controller = AdaptiveRequestController(
@@ -369,6 +389,7 @@ class PathPlunderer:
             no_error=self.no_error,
             no_color=self.no_color,
             stop_event=self._stop,
+            pause_event=self._pause,
         )
         self.response_filter = self._build_response_filter()
         self._replay_session: Any = None
@@ -729,7 +750,18 @@ class PathPlunderer:
         self.response_filter = self._build_response_filter()
         return True
 
-    def _brute(self, base: str, filename: str, pbar: Any) -> None:
+    def _brute(
+        self,
+        base: str,
+        filename: str,
+        pbar: Any = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        if not self._interrupt.wait_until_resumed(cancel_event):
+            if pbar:
+                pbar.update(1)
+            return
+
         filename = filename.lstrip("/")
         target = base + filename
         if self.add_slash and not target.endswith("/"):
@@ -745,10 +777,15 @@ class PathPlunderer:
                 pbar.update(1)
             return
 
-        resp = self.http_client.request(self.methods, target, data=self.data)
+        resp = self.http_client.request(
+            self.methods,
+            target,
+            data=self.data,
+            cancel_event=cancel_event,
+        )
         if pbar:
             pbar.update(1)
-        if resp is None:
+        if resp is None or not self._interrupt.wait_until_resumed(cancel_event):
             return
         if resp.status_code not in self.codes:
             return
@@ -782,7 +819,14 @@ class PathPlunderer:
             resolved_redir = resolve_url(target, redirect)
             if resolved_redir and same_origin(resolved_redir, self.base_url) and resolved_redir.endswith("/"):
                 if self.registry.try_claim_request(resolved_redir):
-                    follow_resp = self.http_client.request("GET", resolved_redir, allow_redirects=False)
+                    follow_resp = self.http_client.request(
+                        "GET",
+                        resolved_redir,
+                        allow_redirects=False,
+                        cancel_event=cancel_event,
+                    )
+                    if not self._interrupt.wait_until_resumed(cancel_event):
+                        return
                     if follow_resp and follow_resp.status_code == 200:
                         f_ct = (follow_resp.headers.get("Content-Type", "") if hasattr(follow_resp, "headers") else "").split(";", 1)[0].strip()
                         f_bt = getattr(follow_resp, "text", "") or ""
@@ -797,6 +841,18 @@ class PathPlunderer:
                             if self.do_extract_secrets:
                                 with self._lock:
                                     self._pending_secret_urls.append((resolved_redir, f_bt))
+                        else:
+                            redir_key = self.registry.endpoint_key(resolved_redir)
+                            with self._lock:
+                                self._prefetched_by_key[redir_key] = follow_resp
+                                self._dir_prefetched_resps.append((resolved_redir, follow_resp, target))
+                                if f_bt:
+                                    self._crawl_page_bodies.append((resolved_redir, f_bt))
+                                if self.do_extract_secrets and f_bt:
+                                    self._pending_secret_urls.append((resolved_redir, f_bt))
+
+        if self._interrupt.is_aborted(cancel_event):
+            return
 
         extracted_urls = (
             extract_links(target, bt, same_origin_only=True, content_type=ct)
@@ -860,20 +916,22 @@ class PathPlunderer:
                             if base_seg and len(base_seg) >= 2:
                                 self.discovered_words.add(base_seg)
 
-        if not redirect_is_listing:
+        if not redirect_is_listing and not self._interrupt.is_aborted(cancel_event):
             if self.registry.try_claim_report(result.url):
                 self._record_and_print_result(result, print_line=True)
 
         if self.collect_backups and resp.status_code < 500:
             for bext in BACKUP_EXTS:
-                if self._stop.is_set():
+                if not self._interrupt.wait_until_resumed(cancel_event):
                     break
                 b_url = target + bext
                 if not self.registry.try_claim_request(b_url):
                     continue
-                bresp = self.http_client.request("GET", b_url)
+                bresp = self.http_client.request("GET", b_url, cancel_event=cancel_event)
                 if bresp is None or bresp.status_code >= 400 or self._should_filter(bresp, request_url=b_url):
                     continue
+                if self._interrupt.is_aborted(cancel_event):
+                    break
                 if self.registry.try_claim_report(b_url):
                     br = ScanResult(
                         url=getattr(bresp, "url", b_url) or b_url,
@@ -890,6 +948,7 @@ class PathPlunderer:
         base_url: str,
         extra_words: Optional[List[str]] = None,
         extra_exts: Optional[List[str]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         if extra_words is not None or extra_exts is not None:
             combos: List[str] = []
@@ -915,7 +974,7 @@ class PathPlunderer:
                 if w.strip()
             ]
 
-        if not combos:
+        if not combos or self._interrupt.is_aborted(cancel_event):
             return
 
         pbar = None
@@ -923,45 +982,77 @@ class PathPlunderer:
             label = base_url.rstrip("/").rsplit("/", 1)[-1] or "/"
             suffix = " [+words]" if extra_words else " [+exts]" if extra_exts else ""
             pbar = tqdm(total=len(combos), desc=f"  {label}{suffix}", leave=False)
+            self._interrupt.set_pbar(pbar)
 
         executor = None
+        window = max(self._current_threads * 4, 64)
+        combo_iter = iter(combos)
+        pending: Set[Future[Any]] = set()
         try:
             executor = ThreadPoolExecutor(max_workers=self._current_threads)
-            futures = [executor.submit(self._brute, base_url, combo, pbar) for combo in combos]
-            for fut in as_completed(futures):
-                if self._stop.is_set():
-                    for f in futures:
-                        f.cancel()
+            for combo in combo_iter:
+                pending.add(executor.submit(self._brute, base_url, combo, None, cancel_event))
+                if len(pending) >= window:
                     break
-                try:
-                    fut.result()
-                except Exception as exc:
-                    if self.debug and not self.no_error:
-                        red = "" if self.no_color else Fore.RED
-                        rst = "" if self.no_color else Fore.RESET
-                        tqdm.write(f"{red}  [ERR] {exc}{rst}")
+
+            while pending:
+                self._interrupt.poll()
+                if self._interrupt.is_aborted(cancel_event):
+                    for fut in pending:
+                        fut.cancel()
+                    break
+
+                done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    if pbar:
+                        pbar.update(1)
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        if self.debug and not self.no_error:
+                            red = "" if self.no_color else Fore.RED
+                            rst = "" if self.no_color else Fore.RESET
+                            tqdm.write(f"{red}  [ERR] {exc}{rst}")
+
+                if self._interrupt.is_aborted(cancel_event):
+                    for fut in pending:
+                        fut.cancel()
+                    break
+
+                while len(pending) < window:
+                    try:
+                        next_combo = next(combo_iter)
+                    except StopIteration:
+                        break
+                    pending.add(executor.submit(self._brute, base_url, next_combo, None, cancel_event))
         finally:
+            self._interrupt.set_pbar(None)
             if executor:
-                executor.shutdown(wait=False)
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    executor.shutdown(wait=False)
             if pbar:
                 pbar.close()
 
     def _run_crawl_from_seeds(
         self,
         seed_urls: List[CrawlTask],
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
-        if not seed_urls or self._stop.is_set():
+        if not seed_urls or self._interrupt.is_aborted(cancel_event):
             return
 
         def _on_crawl_result(res: ScanResult) -> None:
-            self._record_and_print_result(res, print_line=True)
+            if not self._interrupt.is_aborted(cancel_event):
+                self._record_and_print_result(res, print_line=True)
 
         crawler = RecursiveCrawler(
             base_url=self.url,
             registry=self.registry,
             recursion_manager=self.recursion_manager,
             response_filter=self.response_filter,
-            request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+            request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=cancel_event, **kw),
             on_result=_on_crawl_result,
             on_dir_listing=self._handle_directory_listing,
             crawl_paths=self.crawl_paths,
@@ -983,6 +1074,9 @@ class PathPlunderer:
             crawled_page_bodies=self._crawl_page_bodies,
             no_color=self.no_color,
             stop_event=self._stop,
+            cancel_event=cancel_event,
+            pause_event=self._pause,
+            interrupt_poll=self._interrupt.poll,
         )
         crawler.crawl(seed_urls)
 
@@ -1015,20 +1109,44 @@ class PathPlunderer:
         if not self.quiet:
             tqdm.write(pretty_banner(self.no_color))
 
-        def _handle_sigint(sig: Any, frame: Any) -> None:
-            self._stop.set()
-            yel = "" if self.no_color else Fore.YELLOW
-            rst = "" if self.no_color else Fore.RESET
-            tqdm.write(f"{yel}\n  [!] Ctrl+C — stopping...{rst}")
+        yel = "" if self.no_color else Fore.YELLOW
+        rst = "" if self.no_color else Fore.RESET
 
+        prev_sigint: Any = None
+        sigint_installed = False
         try:
-            signal.signal(signal.SIGINT, _handle_sigint)
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._interrupt.handle_sigint)
+            sigint_installed = True
         except (OSError, ValueError):
             pass
 
+        try:
+            return self._execute_scan_pipeline()
+        except KeyboardInterrupt:
+            self._stop.set()
+            tqdm.write(f"{yel}\n  [!] Ctrl+C — stopping completely...{rst}")
+            if self.save_state_file and (self.results or self.recursion_manager.scanned_urls()):
+                self._save_checkpoint(self.save_state_file)
+            if self.start_time:
+                self._print_summary()
+            return self.results
+        finally:
+            if sigint_installed:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except (OSError, ValueError):
+                    pass
+
+    def _execute_scan_pipeline(self) -> List[ScanResult]:
+        """Internal scan execution pipeline guarded by checkAndRun signal management."""
         session = self._make_session()
-        if not self._prechecks(session):
-            return []
+        self._interrupt.set_precheck(True)
+        try:
+            if not self._prechecks(session):
+                return []
+        finally:
+            self._interrupt.set_precheck(False)
 
         if self.logfile:
             Path(self.logfile).write_text("", encoding="utf-8")
@@ -1036,36 +1154,52 @@ class PathPlunderer:
             self._print_header()
         self.start_time = time.perf_counter()
 
+        yel = "" if self.no_color else Fore.YELLOW
+        cyn = "" if self.no_color else Fore.CYAN
+        rst = "" if self.no_color else Fore.RESET
+
         if self.wayback_only or (self.wayback_all and not self.wayback):
-            run_wayback(
-                target_url=self.url,
-                session=session,
-                results=self.results,
-                all_secrets=self.all_secrets,
-                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                should_filter_fn=self._should_filter,
-                wayback_all=self.wayback_all,
-                wayback_output=self.wayback_output,
-                wayback_filter_status=self.wayback_filter_status,
-                do_extract_secrets=self.do_extract_secrets,
-                threads=self.threads,
-                no_progress=self.no_progress,
-                no_color=self.no_color,
-                debug=self.debug,
-                stop_event=self._stop,
-                on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
-                on_bypass_target=lambda base, p: run_bypass_for_target(
-                    base=base,
-                    path=p,
-                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+            wb_cancel = self._interrupt.begin_scope("phase", "Wayback Machine")
+            try:
+                run_wayback(
+                    target_url=self.url,
+                    session=session,
+                    results=self.results,
+                    all_secrets=self.all_secrets,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=wb_cancel, **kw),
                     should_filter_fn=self._should_filter,
+                    wayback_all=self.wayback_all,
+                    wayback_output=self.wayback_output,
+                    wayback_filter_status=self.wayback_filter_status,
+                    do_extract_secrets=self.do_extract_secrets,
                     threads=self.threads,
-                    verbose=self.verbose,
+                    no_progress=self.no_progress,
                     no_color=self.no_color,
+                    debug=self.debug,
                     stop_event=self._stop,
-                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
-                ),
-            )
+                    cancel_event=wb_cancel,
+                    pause_event=self._pause,
+                    interrupt_poll=self._interrupt.poll,
+                    set_pbar=self._interrupt.set_pbar,
+                    on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
+                    on_bypass_target=lambda base, p: run_bypass_for_target(
+                        base=base,
+                        path=p,
+                        request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=wb_cancel, **kw),
+                        should_filter_fn=self._should_filter,
+                        threads=self.threads,
+                        verbose=self.verbose,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=wb_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                        on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                    ),
+                )
+            finally:
+                self._interrupt.end_scope(wb_cancel)
+                wb_cancel.set()
             self._print_summary()
             return self.results
 
@@ -1076,26 +1210,33 @@ class PathPlunderer:
                 if raw not in seen_bp:
                     seen_bp.add(raw)
                     targets.append(raw)
-            yel = "" if self.no_color else Fore.YELLOW
-            rst = "" if self.no_color else Fore.RESET
             tqdm.write(f"{yel}\n  [403 BYPASS] Bypass-only — {len(targets)} target(s){rst}")
-            for raw_url in targets:
-                if self._stop.is_set():
-                    break
-                if not raw_url.startswith(("http://", "https://")):
-                    raw_url = detect_scheme(raw_url, no_color=self.no_color)
-                parsed = urlparse(raw_url.rstrip("/"))
-                run_bypass_for_target(
-                    base=f"{parsed.scheme}://{parsed.netloc}",
-                    path=parsed.path or "/",
-                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                    should_filter_fn=self._should_filter,
-                    threads=self.threads,
-                    verbose=self.verbose,
-                    no_color=self.no_color,
-                    stop_event=self._stop,
-                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
-                )
+            bp_cancel = self._interrupt.begin_scope("phase", "403 Bypass")
+            try:
+                for raw_url in targets:
+                    self._interrupt.poll()
+                    if self._interrupt.is_aborted(bp_cancel):
+                        break
+                    if not raw_url.startswith(("http://", "https://")):
+                        raw_url = detect_scheme(raw_url, no_color=self.no_color)
+                    parsed = urlparse(raw_url.rstrip("/"))
+                    run_bypass_for_target(
+                        base=f"{parsed.scheme}://{parsed.netloc}",
+                        path=parsed.path or "/",
+                        request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=bp_cancel, **kw),
+                        should_filter_fn=self._should_filter,
+                        threads=self.threads,
+                        verbose=self.verbose,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=bp_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                        on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                    )
+            finally:
+                self._interrupt.end_scope(bp_cancel)
+                bp_cancel.set()
             self._print_summary()
             return self.results
 
@@ -1104,8 +1245,6 @@ class PathPlunderer:
         if not self.recursion_manager.has_pending() and not self.recursion_manager.scanned_urls():
             self.recursion_manager.seed_root()
 
-        cyn = "" if self.no_color else Fore.CYAN
-        rst = "" if self.no_color else Fore.RESET
         crawl_banner_printed = False
 
         # Check if initial base URL itself is an open directory listing
@@ -1126,6 +1265,9 @@ class PathPlunderer:
 
         try:
             while not self._stop.is_set():
+                self._interrupt.poll()
+                if self._stop.is_set():
+                    break
                 cand = self.recursion_manager.pop_next()
                 if cand is None:
                     break
@@ -1134,72 +1276,137 @@ class PathPlunderer:
                 if self.recursion_manager.is_dir_listing(base):
                     continue
 
-                tqdm.write(f"{cyn}\n  [DIR] Scanning: {base}{rst}")
-                results_before = len(self.results)
-                prefetch_before = len(self._dir_prefetched_resps)
-                words_before = set(self.discovered_words)
-                exts_before = set(self.discovered_exts)
+                dir_cancel = self._interrupt.begin_scope("dir", base)
+                try:
+                    tqdm.write(f"{cyn}\n  [DIR] Scanning: {base}{rst}")
+                    results_before = len(self.results)
+                    prefetch_before = len(self._dir_prefetched_resps)
+                    words_before = set(self.discovered_words)
+                    exts_before = set(self.discovered_exts)
 
-                if self.wordlist:
-                    self._scan_dir(base)
+                    if self.wordlist and not self._interrupt.is_aborted(dir_cancel):
+                        self._scan_dir(base, cancel_event=dir_cancel)
 
-                if (self.collect_words or self.do_extract_links) and not self._stop.is_set():
-                    new_words = self.discovered_words - words_before
-                    if new_words:
-                        tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
-                        self._scan_dir(base, extra_words=list(new_words))
+                    if (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
+                        new_words = self.discovered_words - words_before
+                        if new_words:
+                            tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
+                            self._scan_dir(base, extra_words=list(new_words), cancel_event=dir_cancel)
 
-                if self.collect_exts and not self._stop.is_set():
-                    new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
-                    if new_exts:
-                        self.exts.extend(new_exts)
-                        tqdm.write(
-                            f"{cyn}  [-E] {len(new_exts)} new extension(s) found: {' '.join(new_exts)} — rescanning {base}{rst}"
-                        )
-                        self._scan_dir(base, extra_exts=new_exts)
-
-                if self.crawl and not self._stop.is_set():
-                    if not crawl_banner_printed:
-                        tqdm.write(f"{cyn}\n  [CRAWL] Crawling discovered paths...{rst}")
-                        crawl_banner_printed = True
-
-                    seed_tasks: List[CrawlTask] = []
-                    if cand.depth == 0 and self._initial_base_resp is not None:
-                        seed_tasks.append(
-                            CrawlTask(
-                                url=base,
-                                depth=0,
-                                source_page=base,
-                                discovery_source="seed",
-                                prefetched_resp=self._initial_base_resp,
+                    if self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
+                        new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
+                        if new_exts:
+                            self.exts.extend(new_exts)
+                            tqdm.write(
+                                f"{cyn}  [-E] {len(new_exts)} new extension(s) found: {' '.join(new_exts)} — rescanning {base}{rst}"
                             )
-                        )
-                    else:
-                        seed_tasks.append(
-                            CrawlTask(
-                                url=base,
-                                depth=cand.depth,
-                                source_page=base,
-                                discovery_source="dir_seed",
-                            )
-                        )
-                    prefetched_map = {
-                        u: (r_obj, src_b)
-                        for u, r_obj, src_b in self._dir_prefetched_resps[prefetch_before:]
-                    }
-                    for res in self.results[results_before:]:
-                        if 0 < res.status < 400 and not self.recursion_manager.is_dir_listing(res.url):
-                            pf_obj, pf_src = prefetched_map.get(res.url, (None, base))
+                            self._scan_dir(base, extra_exts=new_exts, cancel_event=dir_cancel)
+
+                    if self.crawl and not self._interrupt.is_aborted(dir_cancel):
+                        if not crawl_banner_printed:
+                            tqdm.write(f"{cyn}\n  [CRAWL] Crawling discovered paths...{rst}")
+                            crawl_banner_printed = True
+
+                        seed_tasks: List[CrawlTask] = []
+                        if cand.depth == 0 and self._initial_base_resp is not None:
                             seed_tasks.append(
                                 CrawlTask(
-                                    url=res.url,
-                                    depth=cand.depth,
-                                    source_page=pf_src,
-                                    discovery_source="dirbust_seed",
-                                    prefetched_resp=pf_obj,
+                                    url=base,
+                                    depth=0,
+                                    source_page=base,
+                                    discovery_source="seed",
+                                    prefetched_resp=self._initial_base_resp,
                                 )
                             )
-                    self._run_crawl_from_seeds(seed_tasks)
+                        else:
+                            base_key = self.registry.endpoint_key(base)
+                            with self._lock:
+                                pf_base = self._prefetched_by_key.get(base_key)
+                            seed_tasks.append(
+                                CrawlTask(
+                                    url=base,
+                                    depth=cand.depth,
+                                    source_page=base,
+                                    discovery_source="dir_seed",
+                                    prefetched_resp=pf_base,
+                                )
+                            )
+                            with self._lock:
+                                saved_body = next(
+                                    (
+                                        b_txt
+                                        for b_url, b_txt in self._crawl_page_bodies
+                                        if self.registry.endpoint_key(b_url) == base_key
+                                    ),
+                                    None,
+                                )
+                            if saved_body:
+                                for child_u, raw_ref in extract_link_references(base, saved_body, same_origin_only=True):
+                                    for cand_u, ctx_lbl in expand_url_with_context_paths(
+                                        child_u,
+                                        self.url,
+                                        self.crawl_paths,
+                                        raw_ref=raw_ref,
+                                        case_sensitive=self.case_sensitive_paths,
+                                        same_origin_only=True,
+                                    ):
+                                        if not self.registry.is_requested(cand_u):
+                                            seed_tasks.append(
+                                                CrawlTask(
+                                                    url=cand_u,
+                                                    depth=cand.depth + 1,
+                                                    source_page=base,
+                                                    discovery_source="crawl" if ctx_lbl == "source" else "crawl_context",
+                                                    context_label=ctx_lbl,
+                                                    raw_ref=raw_ref,
+                                                )
+                                            )
+                        prefetched_slice = self._dir_prefetched_resps[prefetch_before:]
+                        prefetched_map = {
+                            u: (r_obj, src_b)
+                            for u, r_obj, src_b in prefetched_slice
+                        }
+                        added_pf: Set[str] = set()
+                        for res in self.results[results_before:]:
+                            if 0 < res.status < 400 and not self.recursion_manager.is_dir_listing(res.url):
+                                pf_obj, pf_src = prefetched_map.get(res.url, (None, base))
+                                added_pf.add(self.registry.endpoint_key(res.url))
+                                seed_tasks.append(
+                                    CrawlTask(
+                                        url=res.url,
+                                        depth=cand.depth,
+                                        source_page=pf_src,
+                                        discovery_source="dirbust_seed",
+                                        prefetched_resp=pf_obj,
+                                    )
+                                )
+                        for pf_url, r_obj, src_b in prefetched_slice:
+                            k_pf = self.registry.endpoint_key(pf_url)
+                            if k_pf not in added_pf:
+                                added_pf.add(k_pf)
+                                seed_tasks.append(
+                                    CrawlTask(
+                                        url=pf_url,
+                                        depth=cand.depth,
+                                        source_page=src_b,
+                                        discovery_source="dirbust_redirect_seed",
+                                        prefetched_resp=r_obj,
+                                    )
+                                )
+                        self._run_crawl_from_seeds(seed_tasks, cancel_event=dir_cancel)
+
+                    self._interrupt.poll()
+                    if dir_cancel.is_set() and not self._stop.is_set():
+                        rem = self.recursion_manager.pending_count()
+                        if rem > 0:
+                            tqdm.write(
+                                f"{yel}  [DIR] Skipped {base} — moving to next directory ({rem} queued).{rst}"
+                            )
+                        else:
+                            tqdm.write(f"{yel}  [DIR] Skipped {base} — no more directories queued.{rst}")
+                finally:
+                    self._interrupt.end_scope(dir_cancel)
+                    dir_cancel.set()
 
                 if self.save_state_file:
                     self._save_checkpoint(self.save_state_file)
@@ -1213,27 +1420,35 @@ class PathPlunderer:
 
         # PHASE 2 — Probe
         if self.probe and not self._stop.is_set():
-            probe_dirs = sorted(
-                d for d in self.recursion_manager.scanned_urls() if not self.recursion_manager.is_dir_listing(d)
-            )
-            prober = ProbeRunner(
-                base_url=self.url,
-                registry=self.registry,
-                response_filter=self.response_filter,
-                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                on_result=lambda r, _log_s: self._record_and_print_result(r, print_line=True),
-                probe_paths=self.probe_paths,
-                threads=self.threads,
-                dont_scan=self.dont_scan,
-                do_extract_secrets=self.do_extract_secrets,
-                all_secrets=self.all_secrets,
-                no_color=self.no_color,
-                stop_event=self._stop,
-            )
-            source_pages = list(self._crawl_page_bodies)
-            if not source_pages and self._initial_base_resp is not None:
-                source_pages = [(self.url, getattr(self._initial_base_resp, "text", "") or "")]
-            prober.run(probe_dirs, source_pages=source_pages)
+            probe_cancel = self._interrupt.begin_scope("phase", "Probe")
+            try:
+                probe_dirs = sorted(
+                    d for d in self.recursion_manager.scanned_urls() if not self.recursion_manager.is_dir_listing(d)
+                )
+                prober = ProbeRunner(
+                    base_url=self.url,
+                    registry=self.registry,
+                    response_filter=self.response_filter,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=probe_cancel, **kw),
+                    on_result=lambda r, _log_s: self._record_and_print_result(r, print_line=True),
+                    probe_paths=self.probe_paths,
+                    threads=self.threads,
+                    dont_scan=self.dont_scan,
+                    do_extract_secrets=self.do_extract_secrets,
+                    all_secrets=self.all_secrets,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    cancel_event=probe_cancel,
+                    pause_event=self._pause,
+                    interrupt_poll=self._interrupt.poll,
+                )
+                source_pages = list(self._crawl_page_bodies)
+                if not source_pages and self._initial_base_resp is not None:
+                    source_pages = [(self.url, getattr(self._initial_base_resp, "text", "") or "")]
+                prober.run(probe_dirs, source_pages=source_pages)
+            finally:
+                self._interrupt.end_scope(probe_cancel)
+                probe_cancel.set()
 
         # PHASE 2b — List-dir (--list-dir explicit HEAD verification)
         if self.list_dir and not self._stop.is_set() and self.directory_listings:
@@ -1242,117 +1457,165 @@ class PathPlunderer:
             tqdm.write(
                 f"{b_yel}\n  [LIST-DIR] Enumerating {len(self.directory_listings)} open listing(s)...{s_rst}"
             )
-            for listing_url in sorted(self.directory_listings):
-                if self._stop.is_set():
-                    break
-                listing = self.directory_listings[listing_url]
-                enumerate_listing_entries(
-                    listing,
-                    lambda m, u: self.http_client.request(m, u),
-                    threads=self.threads,
-                    no_color=self.no_color,
-                    stop_event=self._stop,
-                    on_result=lambda r, line: (
-                        self._record_and_print_result(r, print_line=False),
-                        tqdm.write(line),
-                        self._log(line),
-                    ),
-                )
+            ld_cancel = self._interrupt.begin_scope("phase", "Directory Listing Enumeration")
+            try:
+                for listing_url in sorted(self.directory_listings):
+                    self._interrupt.poll()
+                    if self._interrupt.is_aborted(ld_cancel):
+                        break
+                    listing = self.directory_listings[listing_url]
+                    enumerate_listing_entries(
+                        listing,
+                        lambda m, u: self.http_client.request(m, u, cancel_event=ld_cancel),
+                        threads=self.threads,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=ld_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                        on_result=lambda r, line: (
+                            self._record_and_print_result(r, print_line=False),
+                            tqdm.write(line),
+                            self._log(line),
+                        ),
+                    )
+            finally:
+                self._interrupt.end_scope(ld_cancel)
+                ld_cancel.set()
 
         # PHASE 2c — Parameter mining
         if self.param_mine and not self._stop.is_set():
-            mine_targets = sorted(
-                {
-                    r.url
-                    for r in self.results
-                    if 200 <= r.status < 300
-                    and r.url.rsplit(".", 1)[-1].lower()
-                    not in {"css", "js", "png", "jpg", "jpeg", "gif", "ico", "svg", "woff", "woff2", "ttf", "map"}
-                }
-            )
-            if self.url not in mine_targets:
-                mine_targets = [self.url] + mine_targets
-            mine_params(
-                urls=mine_targets,
-                results=self.results,
-                discovered_words=self.discovered_words,
-                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                no_progress=self.no_progress,
-                no_color=self.no_color,
-                stop_event=self._stop,
-                on_result=lambda r, line: (self._record_and_print_result(r, print_line=False), self._log(line)),
-            )
+            pm_cancel = self._interrupt.begin_scope("phase", "Parameter Mining")
+            try:
+                mine_targets = sorted(
+                    {
+                        r.url
+                        for r in self.results
+                        if 200 <= r.status < 300
+                        and r.url.rsplit(".", 1)[-1].lower()
+                        not in {"css", "js", "png", "jpg", "jpeg", "gif", "ico", "svg", "woff", "woff2", "ttf", "map"}
+                    }
+                )
+                if self.url not in mine_targets:
+                    mine_targets = [self.url] + mine_targets
+                mine_params(
+                    urls=mine_targets,
+                    results=self.results,
+                    discovered_words=self.discovered_words,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=pm_cancel, **kw),
+                    no_progress=self.no_progress,
+                    no_color=self.no_color,
+                    stop_event=self._stop,
+                    cancel_event=pm_cancel,
+                    pause_event=self._pause,
+                    interrupt_poll=self._interrupt.poll,
+                    set_pbar=self._interrupt.set_pbar,
+                    on_result=lambda r, line: (self._record_and_print_result(r, print_line=False), self._log(line)),
+                )
+            finally:
+                self._interrupt.end_scope(pm_cancel)
+                pm_cancel.set()
 
         # PHASE 3 — 403 Bypass
         if self.bypass_403 and not self._stop.is_set() and self._pending_bypass:
-            yel = "" if self.no_color else Fore.YELLOW
             tqdm.write(f"{yel}\n  [403 BYPASS] Running on {len(self._pending_bypass)} forbidden URLs...{rst}")
-            for base, path in self._pending_bypass:
-                if self._stop.is_set():
-                    break
-                run_bypass_for_target(
-                    base=base,
-                    path=path,
-                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                    should_filter_fn=self._should_filter,
-                    threads=self.threads,
-                    verbose=self.verbose,
-                    no_color=self.no_color,
-                    stop_event=self._stop,
-                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
-                )
+            bp_cancel = self._interrupt.begin_scope("phase", "403 Bypass")
+            try:
+                for base, path in self._pending_bypass:
+                    self._interrupt.poll()
+                    if self._interrupt.is_aborted(bp_cancel):
+                        break
+                    run_bypass_for_target(
+                        base=base,
+                        path=path,
+                        request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=bp_cancel, **kw),
+                        should_filter_fn=self._should_filter,
+                        threads=self.threads,
+                        verbose=self.verbose,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=bp_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                        on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                    )
+            finally:
+                self._interrupt.end_scope(bp_cancel)
+                bp_cancel.set()
         self._pending_bypass.clear()
 
         # PHASE 4 — Secret extraction
-        if self.do_extract_secrets:
-            run_secrets_pass(
-                pending_secret_urls=self._pending_secret_urls,
-                all_secrets=self.all_secrets,
-                no_color=self.no_color,
-                stop_event=self._stop,
-                on_log=self._log,
-            )
-            if not self._stop.is_set():
-                run_secrets_crawl(
-                    results=self.results,
+        if self.do_extract_secrets and not self._stop.is_set():
+            sec_cancel = self._interrupt.begin_scope("phase", "Secret Extraction")
+            try:
+                run_secrets_pass(
+                    pending_secret_urls=self._pending_secret_urls,
                     all_secrets=self.all_secrets,
-                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                    threads=self.threads,
                     no_color=self.no_color,
                     stop_event=self._stop,
+                    cancel_event=sec_cancel,
+                    interrupt_poll=self._interrupt.poll,
+                    on_log=self._log,
                 )
+                if not self._interrupt.is_aborted(sec_cancel):
+                    run_secrets_crawl(
+                        results=self.results,
+                        all_secrets=self.all_secrets,
+                        request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=sec_cancel, **kw),
+                        threads=self.threads,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=sec_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                    )
+            finally:
+                self._interrupt.end_scope(sec_cancel)
+                sec_cancel.set()
 
         # PHASE 5 — Wayback Machine
         if (self.wayback or self.wayback_all) and not self._stop.is_set():
-            run_wayback(
-                target_url=self.url,
-                session=session,
-                results=self.results,
-                all_secrets=self.all_secrets,
-                request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
-                should_filter_fn=self._should_filter,
-                wayback_all=self.wayback_all,
-                wayback_output=self.wayback_output,
-                wayback_filter_status=self.wayback_filter_status,
-                do_extract_secrets=self.do_extract_secrets,
-                threads=self.threads,
-                no_progress=self.no_progress,
-                no_color=self.no_color,
-                debug=self.debug,
-                stop_event=self._stop,
-                on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
-                on_bypass_target=lambda base, p: run_bypass_for_target(
-                    base=base,
-                    path=p,
-                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, **kw),
+            wb_cancel = self._interrupt.begin_scope("phase", "Wayback Machine")
+            try:
+                run_wayback(
+                    target_url=self.url,
+                    session=session,
+                    results=self.results,
+                    all_secrets=self.all_secrets,
+                    request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=wb_cancel, **kw),
                     should_filter_fn=self._should_filter,
+                    wayback_all=self.wayback_all,
+                    wayback_output=self.wayback_output,
+                    wayback_filter_status=self.wayback_filter_status,
+                    do_extract_secrets=self.do_extract_secrets,
                     threads=self.threads,
-                    verbose=self.verbose,
+                    no_progress=self.no_progress,
                     no_color=self.no_color,
+                    debug=self.debug,
                     stop_event=self._stop,
-                    on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
-                ),
-            )
+                    cancel_event=wb_cancel,
+                    pause_event=self._pause,
+                    interrupt_poll=self._interrupt.poll,
+                    set_pbar=self._interrupt.set_pbar,
+                    on_result=lambda r2: self._record_and_print_result(r2, print_line=False),
+                    on_bypass_target=lambda base, p: run_bypass_for_target(
+                        base=base,
+                        path=p,
+                        request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=wb_cancel, **kw),
+                        should_filter_fn=self._should_filter,
+                        threads=self.threads,
+                        verbose=self.verbose,
+                        no_color=self.no_color,
+                        stop_event=self._stop,
+                        cancel_event=wb_cancel,
+                        pause_event=self._pause,
+                        interrupt_poll=self._interrupt.poll,
+                        on_result=lambda r, log_s: (self._record_and_print_result(r, print_line=False), self._log(log_s)),
+                    ),
+                )
+            finally:
+                self._interrupt.end_scope(wb_cancel)
+                wb_cancel.set()
 
         if self.save_state_file:
             self._save_checkpoint(self.save_state_file)

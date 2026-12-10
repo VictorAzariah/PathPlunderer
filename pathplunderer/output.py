@@ -76,6 +76,9 @@ except ImportError:
         def clear(self) -> None:
             pass
 
+        def refresh(self) -> None:
+            pass
+
         def close(self) -> None:
             pass
 

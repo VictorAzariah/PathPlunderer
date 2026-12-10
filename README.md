@@ -112,7 +112,7 @@ PathPlunderer/
 │   │   ├── response_analyzer.py# Multi-probe soft-404/wildcard calibration & secrets
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
-│       ├── dir/                # scanner, recursion, crawler, probe, directory_listing, filtering, smart_skip, endpoint_discovery
+│       ├── dir/                # scanner, recursion, crawler, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
 │       ├── subdomain.py        # DNS subdomain enumeration
 │       ├── vhost.py            # Virtual host discovery
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer
@@ -197,6 +197,15 @@ Open directory indexes (`Index of /`, `Directory listing for /`, Apache/Nginx/Py
 - `--csv FILE` — Export discovered endpoints as CSV
 - `--save-state FILE` / `--resume FILE` — Save and resume directory/crawl checkpoint state
 - `--no-status` — Omit HTTP status code column in output (with ANSI-aligned help menus across all 6 modes)
+
+### 🛑 Interactive Ctrl+C Control (Skip Dir vs Stop Completely)
+
+Pressing `Ctrl+C` during `dir` mode pauses worker threads cleanly and prompts you for full control:
+
+- `[s]` **Skip this directory** (or current post-dir phase) — stops scanning the current directory immediately and advances to the next queued directory
+- `[q]` **Stop scan completely** — saves any checkpoint (`--save-state`), writes report exports (`-o`/`--json`/`--jsonl`/`--csv`), prints the summary, and exits cleanly
+- `[c]` **Continue** — resumes scanning the current directory from where it paused
+- Pressing `Ctrl+C` a second time at the prompt aborts the entire scan immediately.
 
 ---
 

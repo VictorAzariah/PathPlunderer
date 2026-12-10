@@ -46,9 +46,16 @@ def parse_retry_after(header_val: Optional[str], max_wait: float = DEFAULT_MAX_R
 class RateLimiter:
     """Thread-safe global requests-per-second limiter with optional adaptive cooldown."""
 
-    def __init__(self, rate: float = 0.0) -> None:
+    def __init__(
+        self,
+        rate: float = 0.0,
+        stop_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
+    ) -> None:
         self.base_rate: float = max(0.0, float(rate))
         self.rate: float = self.base_rate
+        self._stop = stop_event
+        self._pause = pause_event
         self._lock = threading.Lock()
         self._last = time.monotonic()
         self._cooldown_until: float = 0.0
@@ -88,9 +95,17 @@ class RateLimiter:
             if self.rate < self.base_rate:
                 self.rate = min(self.base_rate, self.rate * 1.15)
 
-    def acquire(self) -> None:
-        """Block until the next request slot is available."""
+    def acquire(self, cancel_event: Optional[threading.Event] = None) -> bool:
+        """Block until the next request slot is available. Returns False if aborted."""
         while True:
+            if self._stop is not None and self._stop.is_set():
+                return False
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if self._pause is not None and not self._pause.is_set():
+                self._pause.wait(0.05)
+                continue
+
             wait = 0.0
             with self._lock:
                 now = time.monotonic()
@@ -103,11 +118,11 @@ class RateLimiter:
                         wait = next_allowed - now
                     else:
                         self._last = now
-                        return
+                        return True
                 else:
-                    return
+                    return True
             if wait > 0:
-                time.sleep(min(wait, 1.0))
+                time.sleep(min(wait, 0.05))
 
 
 class AdaptiveRequestController:
