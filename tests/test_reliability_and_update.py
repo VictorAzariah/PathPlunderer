@@ -229,9 +229,45 @@ def test_self_update_git_and_pip_install_paths(tmp_path):
     src_root = tmp_path / "extracted_pkg"
     src_root.mkdir()
     (src_root / "setup.py").write_text("from setuptools import setup\n", encoding="utf-8")
-    with patch(
+    with patch.object(sys, "platform", "win32"), patch(
         "subprocess.run",
         return_value=type("P", (), {"returncode": 0, "stdout": "Successfully installed", "stderr": ""})(),
     ) as mock_run:
         assert version_mod._update_pip_installation(src_root, "4.4") is True
         assert mock_run.called
+        assert "--break-system-packages" not in mock_run.call_args[0][0]
+
+    # On Linux (PEP 668), --break-system-packages is passed automatically
+    with patch.object(sys, "platform", "linux"), patch(
+        "subprocess.run",
+        return_value=type("P", (), {"returncode": 0, "stdout": "Successfully installed", "stderr": ""})(),
+    ) as mock_run_linux:
+        assert version_mod._update_pip_installation(src_root, "4.4") is True
+        linux_cmd = mock_run_linux.call_args[0][0]
+        assert "--break-system-packages" in linux_cmd
+
+    # On older Linux pip (<23.0.1) that rejects --break-system-packages, retry drops it cleanly
+    with patch.object(sys, "platform", "linux"), patch(
+        "subprocess.run",
+        side_effect=[
+            type("P", (), {"returncode": 2, "stdout": "", "stderr": "ERROR: no such option: --break-system-packages"})(),
+            type("P", (), {"returncode": 0, "stdout": "Successfully installed", "stderr": ""})(),
+        ],
+    ) as mock_run_old_pip:
+        assert version_mod._update_pip_installation(src_root, "4.4") is True
+        assert mock_run_old_pip.call_count == 2
+        assert "--break-system-packages" in mock_run_old_pip.call_args_list[0][0][0]
+        assert "--break-system-packages" not in mock_run_old_pip.call_args_list[1][0][0]
+
+    # On Linux permission error, retry preserves --break-system-packages and adds --user
+    with patch.object(sys, "platform", "linux"), patch(
+        "subprocess.run",
+        side_effect=[
+            type("P", (), {"returncode": 1, "stdout": "", "stderr": "ERROR: Permission denied"})(),
+            type("P", (), {"returncode": 0, "stdout": "Successfully installed", "stderr": ""})(),
+        ],
+    ) as mock_run_perm:
+        assert version_mod._update_pip_installation(src_root, "4.4") is True
+        retry_cmd = mock_run_perm.call_args_list[1][0][0]
+        assert "--break-system-packages" in retry_cmd
+        assert "--user" in retry_cmd

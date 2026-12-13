@@ -36,7 +36,7 @@
 
 ## 🧰 Overview
 
-PathPlunderer is a modular Python web recon tool built for authorized security testing. It combines directory brute-forcing, live recursive crawling, multi-context crawl/probe checking, 403 bypass, parameter mining, subdomain enumeration, virtual host discovery, parameter/header/body fuzzing, multi-cloud bucket enumeration, and WordPress XML-RPC checking — all in one unified CLI with clean, aligned output.
+PathPlunderer is a modular Python web reconnaissance suite built for authorized security testing. It combines smart recursive directory brute-forcing, live queue-based endpoint crawling, independent crawl/probe path contexts, interactive `Ctrl+C` scan control, open directory listing parsing, 403 bypasses, hidden parameter mining, leaked secret detection, Wayback Machine enrichment, subdomain enumeration, virtual host discovery, parameter/header/body fuzzing, multi-cloud bucket enumeration, and WordPress XML-RPC credential checks in one unified CLI.
 
 ```bash
 python PathPlunderer.py -m dir -u https://target.com -x php --probe --secrets --bypass-403 --wayback --wayback-filter-status 200,301
@@ -48,43 +48,348 @@ python PathPlunderer.py -m dir -u https://target.com -x php --probe --secrets --
 
 ---
 
-## ⚡ Install & Update
+## 🏆 Why PathPlunderer Is Better Than Traditional Dirbusting Tools
 
-PathPlunderer supports **two ways** to run on both Linux and Windows:
+Most directory brute-forcers force an awkward trade-off: tools like **Gobuster** stay completely flat (`dir` only, no recursion or crawling), **Dirsearch** or **Feroxbuster** require chaining separate tools for parameter mining, 403 bypassing, secrets extraction, Wayback URLs, subdomains, vhosts, and cloud buckets — and pressing `Ctrl+C` aborts everything or wastes thousands of requests spidering static `/images/` folders and open `Index of /` listings.
+
+**PathPlunderer v4.3** fixes these pain points directly in the scanner engine:
+
+### 1. Intelligence Over Blind Brute-Force
+- **Smart Static-Asset Skip Recursion (ON by default)**: Automatically recurses into high-value paths (`/admin/`, `/api/`, `/v1/`, `/uploads/`, `/config/`, `/backup/`) while skipping static noise (`/images/`, `/css/`, `/fonts/`, `/static/`, `/vendor/`, `/locale/`), eliminating wasted traffic unless `--recurse` is explicitly requested.
+- **Case-Insensitive Directory Deduplication**: `/Admin/`, `/admin/`, and `/ADMIN/` schedule **one** canonical recursive scan by default while preserving display casing — preventing redundant multi-hour loops on case-insensitive servers (override anytime with `--case-sensitive-paths` and inspect decisions with `--debug-recursion`).
+- **Safe Open Directory Listing Handling**: Automatically detects Apache/Nginx/IIS/Python directory indexes (`Index of /`, `Directory listing for /`), parses visible files and directories locally **without** issuing an HTTP request per file or recursively crawling the index tree, and still gives you opt-in `--list-dir` `HEAD` verification when you want live status/sizes.
+
+### 2. Full Interactive Control (`Ctrl+C` Skip-Dir vs Stop)
+- **Skip One Slow Directory Without Losing the Scan**: Pressing `Ctrl+C` during `dir` mode cleanly pauses worker threads, clears the progress bar, shows the current directory and queued directories remaining, and lets you choose:
+  - `[s]` **Skip this directory / phase** and immediately move to the next queued directory
+  - `[q]` **Stop scan completely** (still writes `-o` / `--json` / `--jsonl` / `--csv` reports, saves `--save-state` checkpoint, and prints the summary)
+  - `[c]` **Continue scanning** right where it paused without dropping wordlist entries
+  - Double `Ctrl+C` aborts immediately with zero hung threads.
+
+### 3. Deeper Endpoint Discovery Without Context Flattening
+- **Live Queue-Based Recursive Crawler**: Discovers endpoints across HTML (`href`, `src`, `action`, `iframe`, `script`, `link`, `srcset`, `meta refresh`), JavaScript calls (`fetch`, `axios`, `$.get`, `import`/`require`), CSS `url(...)`, `robots.txt`, and XML sitemaps, queueing child URLs immediately instead of running batch-only passes.
+- **Independent Multi-Path Contexts (`--crawl-path` & `--probe-path`)**: Preserves original source-page / target path context (never flattening everything to `/`) while letting you test additional base prefixes (e.g., `/secure`, `/portal`, `/admin`) independently across crawl and probe results.
+- **Multi-Probe Soft-404 & Wildcard Calibration**: Probes random file, trailing-slash directory, and extension targets before scanning, catching custom 404 templates, catch-all redirects, and dynamic error pages without hiding real endpoints.
+- **Adaptive Rate Control**: Understands `429`/`503` `Retry-After` headers and consecutive timeouts, scaling down and recovering gradually rather than flooding a struggling target.
+
+### 4. Built-In Post-Discovery Recon Suite & 6 Modes in One Tool
+Instead of piping output between five unrelated scripts, PathPlunderer executes the full recon chain automatically when requested:
+- **`--probe`**: Checks well-known sensitive files (`.git/config`, `.env`, Swagger/OpenAPI, actuator endpoints, backups) plus asset-derived paths.
+- **`--bypass-403` / `--bypass-only`**: Runs 100+ path, encoding, method, IIS/Tomcat/Spring Boot, and CDN header bypass variations automatically on `403` hits.
+- **`--param-mine`**: Hunts hidden `GET`, `POST` form, `JSON`, and `X-*` header parameters using cache-busters and length/hash diffing, flagging reflected inputs.
+- **`--secrets`**: Scans responses and deep-crawls linked `.js`/`.json`/`.env`/`.yaml` assets against 40+ regex patterns (AWS/GCP/Azure keys, JWTs, Stripe/GitHub/Slack/Discord tokens, DB URIs, private keys).
+- **`--wayback`**: Surfaces archived URLs via the Wayback CDX API with optional live verification.
+- **Six Built-In Modes (`dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, `xmlrpc`)** + **73 bundled wordlists** inside `Wordlists/` (`common.txt` loads automatically when `-w` is omitted).
+
+### Side-by-Side Comparison
+
+| Capability | PathPlunderer v4.3 | Gobuster | Dirsearch | ffuf | Feroxbuster |
+|---|---|---|---|---|---|
+| Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
+| **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
+| **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
+| Live Queue Recursive **HTML/JS/CSS/Sitemap Crawler** | ✅ Built-in | ❌ | ❌ | ❌ | ✅ Link extraction |
+| Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
+| Built-in **403 Bypass** + **Param Miner** + **Secrets** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
+| Built-in **Wayback CDX** + **WP Theme/Plugin Detect** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
+| Checkpoints (`--save-state`/`--resume`) + `JSON/JSONL/CSV` | ✅ | ⚠️ Text/JSON | ✅ | ✅ | ✅ State/JSON |
+| Subdomain + VHost + Fuzz + Multi-Cloud + XML-RPC Modes | ✅ All 6 built-in | ⚠️ Subdomain/VHost/S3 | ❌ Dir only | ⚠️ Generic fuzzer | ❌ Dir only |
+
+---
+
+## ⚡ Installation & Updating
+
+PathPlunderer runs on **Linux, Windows, and macOS** (Python `3.8+`) and supports **two workflows**: running directly from `PathPlunderer.py` or installing globally as `pathplunderer` via `setup.py` / `pip`.
 
 ### Option 1 — Run Directly (`PathPlunderer.py`)
 
+Best for portable folder checkouts and quick runs without modifying system packages.
+
+**Linux / macOS:**
 ```bash
-git clone https://github.com/VictorAzariah/PathPlunderer
+git clone https://github.com/VictorAzariah/PathPlunderer.git
 cd PathPlunderer
+
+# Recommended: isolated virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-python PathPlunderer.py -m dir -u https://target.com
+
+# Or system-wide on modern Linux distros (Kali / Debian 12+ / Ubuntu 23.04+ PEP 668):
+pip install -r requirements.txt --break-system-packages
+
+python3 PathPlunderer.py --help
 ```
 
-### Option 2 — Install via `setup.py` / `pip` (Global `pathplunderer` Command)
+**Windows (PowerShell / CMD):**
+```powershell
+git clone https://github.com/VictorAzariah/PathPlunderer.git
+cd PathPlunderer
+pip install -r requirements.txt
+python PathPlunderer.py --help
+```
 
+### Option 2 — Install Globally via `setup.py` / `pip` (`pathplunderer` CLI)
+
+Installs the `pathplunderer` console command, modular package, and bundled `Wordlists/` so you can run `pathplunderer` from **any directory**.
+
+**Linux (Kali / Debian / Ubuntu / Arch):**
 ```bash
-git clone https://github.com/VictorAzariah/PathPlunderer
+git clone https://github.com/VictorAzariah/PathPlunderer.git
+cd PathPlunderer
+
+# On Kali / Debian 12+ / Ubuntu 23.04+ (PEP 668 externally-managed environments):
+pip install . --break-system-packages
+
+# Or editable install inside a virtualenv / dev environment:
+pip install -e . --break-system-packages
+
+# Or isolated via pipx:
+pipx install .
+
+# Verify installation from anywhere:
+pathplunderer --version
+pathplunderer -m dir -u https://target.com
+```
+
+**Windows (PowerShell / CMD):**
+```powershell
+git clone https://github.com/VictorAzariah/PathPlunderer.git
 cd PathPlunderer
 pip install .
-# Or editable development install:
-pip install -e .
-# Legacy setup.py install (requires setuptools):
+# Or legacy setuptools install:
 python setup.py install
 
-# Run from any directory on Linux or Windows:
+# Run from any folder:
+pathplunderer --version
 pathplunderer -m dir -u https://target.com
 # Or as a Python module:
 python -m pathplunderer -m dir -u https://target.com
 ```
 
-> **Dependencies:** `colorama` · `requests` · `tqdm` · `dnspython` · `urllib3` (optional dependencies like `dnspython`, `colorama`, and `tqdm` degrade gracefully when absent)
+> **Dependencies:** `requests` (required for HTTP modes) · `colorama` · `tqdm` · `dnspython` · `urllib3` (optional dependencies `colorama`, `tqdm`, and `dnspython` degrade gracefully when absent).
 
-> **Keep it updated:**
-> - Direct checkout / folder: `python PathPlunderer.py --update`
-> - Installed package (`setup.py` / `pip`): `python -m pathplunderer --update` (or `pathplunderer --update` on Linux/macOS)
->
-> `--update` checks the remote version first, refuses legacy single-file overwrites that would corrupt the modular layout, uses `git pull --ff-only` in clean git clones, updates files with rollback protection in ZIP checkouts, and upgrades via `pip` for package installs.
+### Keeping PathPlunderer Updated (`--update`)
+
+| Installation Type | Update Command | How It Updates Safely |
+|---|---|---|
+| Direct checkout (`git clone`) | `python PathPlunderer.py --update` | Pre-checks remote version; runs `git pull --ff-only` when tree is clean (refuses to overwrite uncommitted edits) |
+| Direct ZIP folder (no `.git`) | `python PathPlunderer.py --update` | Downloads full modular release archive with rollback backup; blocks legacy single-file overwrites |
+| Installed package (`Linux`) | `pathplunderer --update` *(or `python3 -m pathplunderer --update`)* | Upgrades via `pip` with **`--break-system-packages` included automatically on Linux** (falls back cleanly on older `pip < 23.0.1` or `--user` permission errors) |
+| Installed package (`Windows`) | `python -m pathplunderer --update` | Upgrades cleanly via `pip` without Windows `.exe` file-lock conflicts |
+
+---
+
+## 📖 Complete Usage Guides
+
+```text
+# Show general help and mode list:
+pathplunderer --help                 # or: python PathPlunderer.py --help
+
+# Show mode-specific options and examples:
+pathplunderer -m <mode> --help       # dir | subdomain | vhost | fuzz | cloud | xmlrpc
+```
+
+### Interactive `Ctrl+C` Control (`dir` Mode)
+
+While running directory busting or post-discovery phases (`Probe`, `Param Mining`, `403 Bypass`, `List-Dir`, `Secrets`, `Wayback`), pressing `Ctrl+C` pauses workers cleanly without progress bar corruption:
+
+```text
+  [!] Ctrl+C detected while scanning directory: https://target.com/uploads/ (2 queued dir(s) remaining)
+      [s] Skip this directory  (move to next dir / phase)
+      [q] Stop scan completely (save results & exit)
+      [c] Continue current scan
+  Choice [s/q/c]:
+```
+
+- Enter **`s`** to abort only `/uploads/` (or the active phase) and jump straight into the next queued directory.
+- Enter **`q`** (or press **`Ctrl+C` twice**) to stop the entire scan immediately while preserving `-o`/`--json`/`--jsonl`/`--csv` outputs and `--save-state` checkpoints.
+- Enter **`c`** to resume right where it paused without dropping any entries.
+
+---
+
+### 1. 🗂️ Directory & Crawl Mode (`-m dir`)
+
+#### Output Format
+Fixed-width columns displaying HTTP status, method, line/word/byte counts, URL, redirect target, discovery tag, content type, source page, and depth:
+
+```text
+  200  GET     65l     877w    5266c  https://target.com/login.php
+  301  GET      2l      28w     169c  https://target.com/admin  → https://target.com/admin/
+  200  GET     18l     120w    1842c  https://target.com/api/v1/users  [CRAWL | ct:application/json | src:https://target.com/app.js | depth:1]
+  403  GET      0l       0w       0c  https://target.com/internal/config.json  [PROBE | /internal]
+```
+
+#### Scan Phases
+
+| # | Phase | Trigger | Description |
+|---|---|---|---|
+| 1 | Calibration | Always | Auto scheme/redirect detection, latency sizing, multi-probe wildcard & soft-404 calibration |
+| 2 | Dir Scan | Always | Concurrent wordlist × extension enumeration (`Wordlists/common.txt` by default) |
+| 3 | Rescans | `-g`, `-E`, `--links` | Re-scans discovered paths with harvested words or extensions |
+| 4 | Live Crawler | Always (off via `--no-crawl`) | Concurrent queue crawling HTML, JS, CSS `url()`, `robots.txt`, and XML sitemaps |
+| 5 | Probe | `--probe` / `--probe-path` | Probes ~130+ well-known sensitive endpoints & asset-derived paths |
+| 6 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
+| 7 | Param Miner | `--param-mine` | Mines hidden GET/POST/JSON parameters and `X-*` headers with reflection checks |
+| 8 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
+| 9 | Secrets | `--secrets` | Extracts leaked keys/tokens/credentials across responses and linked scripts/configs |
+| 10 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
+
+#### Essential Examples
+
+```bash
+# Quick default scan (smart recursion + live crawl + Wordlists/common.txt)
+pathplunderer -m dir -u https://target.com
+
+# Custom wordlist + extensions + aggressive thread count
+pathplunderer -m dir -u https://target.com -w Wordlists/directory-list-2.3-medium.txt -x php,bak,zip,json -t 80
+
+# Thorough recon scan (smart word/backup discovery + extensions + probe + param-mine + secrets + 403 bypass)
+pathplunderer -m dir -u https://target.com -x php --thorough --bypass-403 --wp-detect
+```
+
+#### Independent Multi-Path Contexts (`--crawl-path` & `--probe-path`)
+
+PathPlunderer keeps endpoints in their **original source-page / target directory context** by default. You can independently check additional path prefixes for crawled or probed endpoints without overwriting the original paths:
+
+```bash
+# Check crawled links at the original discovered location + /secure and /portal
+pathplunderer -m dir -u https://example.com/app/ \
+    --crawl-path /secure \
+    --crawl-path /portal
+
+# Check probed sensitive paths at target dir + /admin and /internal (--probe auto-enabled)
+pathplunderer -m dir -u https://example.com \
+    --probe-path /admin \
+    --probe-path /internal
+
+# Combine both independently with case-sensitive path tracking and recursion debugging
+pathplunderer -m dir -u https://example.com/app/ \
+    --crawl-path /secure \
+    --probe-path /admin \
+    --case-sensitive-paths \
+    --debug-recursion
+```
+
+#### Recursion, Directory Listings & Noise Filtering
+
+```bash
+# Smart recursion (default): skips /images/, /css/, /fonts/, /static/, etc. and deduplicates /Admin/ vs /admin/
+pathplunderer -m dir -u https://target.com -w Wordlists/big.txt --depth 4
+
+# Full recursion into EVERY directory (including static folders)
+pathplunderer -m dir -u https://target.com -w Wordlists/big.txt --recurse
+
+# Flat scan (disable recursion entirely)
+pathplunderer -m dir -u https://target.com --no-recurse
+
+# Open directory listings: auto-detected & parsed passively; add --list-dir to HEAD-check every item
+pathplunderer -m dir -u https://target.com --list-dir
+
+# Filter out soft-404 / repetitive noise by size, words, lines, regex, or reference URL similarity
+pathplunderer -m dir -u https://target.com -S 4242 -W 120 -Xr "Page Not Found"
+pathplunderer -m dir -u https://target.com --filter-similar-to https://target.com/does-not-exist
+```
+
+#### Post-Discovery Recon, Rate Limiting, Proxy, Exports & Resume
+
+```bash
+# Hidden GET / POST / JSON / Header Parameter Mining
+pathplunderer -m dir -u https://target.com --param-mine
+
+# 403 Bypass only on specific URLs (skips wordlist scan)
+pathplunderer -m dir -u https://target.com/admin --bypass-only --bypass-urls https://target.com/internal
+
+# Wayback CDX historical check (live filter or passive --wayback-all dump)
+pathplunderer -m dir -u https://target.com --wayback --wayback-filter-status 200,301,403
+pathplunderer -m dir -u https://target.com --wayback-only --wayback-all -o wayback.txt
+
+# Gentle scanning against strict WAFs + Burp Suite proxying & hit replay
+pathplunderer -m dir -u https://target.com --rate-limit 25 --delay 0.1 --auto-throttle --burp --replay-proxy http://127.0.0.1:8080
+
+# Export JSON, JSONL, CSV + save/resume scan state
+pathplunderer -m dir -u https://target.com -o scan.txt --json --jsonl endpoints.jsonl --csv endpoints.csv --save-state state.json
+pathplunderer -m dir -u https://target.com --resume state.json --save-state state.json
+```
+
+---
+
+### 2. 🌐 Subdomain Mode (`-m subdomain`)
+
+Multi-threaded DNS enumeration supporting custom resolvers (`udp`/`tcp`), IPv4/IPv6 nameserver validation, CNAME inspection, and wildcard DNS checking.
+
+```bash
+pathplunderer -m subdomain --domain target.com -w Wordlists/subdomains-top1million-5000.txt --resolver 8.8.8.8 --check-cname -t 100 -o subs.txt
+
+# TCP DNS resolution with higher timeout & wildcard override
+pathplunderer -m subdomain --domain target.com -w Wordlists/subdomains-top1million-20000.txt --resolver 1.1.1.1:53 --protocol tcp --dns-timeout 3 --wildcard
+```
+
+---
+
+### 3. 🖥️ Virtual Host Mode (`-m vhost`)
+
+Brute-forces virtual hosts via `Host:` header injection with baseline calibration and hostname-length noise filtering (`--xh`).
+
+```bash
+# Append domain to wordlist words (e.g., dev -> dev.target.htb)
+pathplunderer -m vhost -u http://10.10.11.100 -w Wordlists/vhosts.txt --domain target.htb --append-domain --xh
+
+# Filter baseline noise by size and status
+pathplunderer -m vhost -u https://10.10.10.5 -w Wordlists/subdomains-top1million-5000.txt --domain target.htb --append-domain --xs 4242 --xl 302
+```
+
+---
+
+### 4. 🎯 Fuzzer Mode (`-m fuzz`)
+
+Replaces the `FUZZ` placeholder anywhere in URL paths, query strings, raw/form/JSON bodies, headers (`-H`), or cookies (`-c`).
+
+```bash
+# API path fuzzing
+pathplunderer -m fuzz -u "https://api.target.com/v1/FUZZ" -w Wordlists/api-endpoints.txt -b 404,400
+
+# URL-encoded POST body fuzzing
+pathplunderer -m fuzz -u "https://target.com/login" --data-urlencoded "user=admin&password=FUZZ" -w payloads.txt -b 401
+
+# JSON POST body fuzzing (auto-sets Content-Type: application/json and POST)
+pathplunderer -m fuzz -u "https://api.target.com/auth" --data-json '{"user":"admin","token":"FUZZ"}' -w tokens.txt -b 401,403
+
+# Header & Cookie fuzzing
+pathplunderer -m fuzz -u "https://target.com/api" -H "X-Api-Version: FUZZ" -c "role=FUZZ" -w Wordlists/fuzz-Bo0oM.txt
+```
+
+---
+
+### 5. ☁️ Multi-Cloud Enumeration Mode (`-m cloud`)
+
+Generates keyword mutations and enumerates public/private storage assets across **AWS S3**, **GCP Storage / Firebase / App Engine**, and **Azure Blob + DNS CNAME** (reporting `OPEN`, `PRIVATE`, and `DNS-EXISTS`).
+
+```bash
+# Enumerate S3, GCP, and Azure with built-in/Wordlists mutations
+pathplunderer -m cloud -k acmecorp -k acme
+
+# Custom mutations file, custom DNS resolver for Azure, CSV output, skipping AWS
+pathplunderer -m cloud -kf keywords.txt -M Wordlists/cloud_mutations.txt -ns 8.8.8.8 --disable-aws -l cloud.csv -f csv
+
+# Exact keywords only (no mutations)
+pathplunderer -m cloud -k acmecorp --quickscan
+```
+
+---
+
+### 6. 🔑 WordPress XML-RPC Mode (`-m xmlrpc`)
+
+Tests credentials against WordPress `xmlrpc.php` via `wp.getUsersBlogs` with proper XML entity escaping, UTF-8 handling, `POST` preservation across `301`/`302` redirects, whitespace-preserving password reads, and diagnostic warnings (`403`, `405`, `429`, XML-RPC disabled). *Use only on authorized targets.*
+
+```bash
+# Single username + password list, stopping on first valid credential
+pathplunderer -m xmlrpc -u https://target.com -U admin -P passwords.txt --stop-on-first -t 10
+
+# Username file + Burp Suite inspection
+pathplunderer -m xmlrpc -u https://target.com -U users.txt -P passwords.txt --burp -t 5 -o wp_creds.txt
+```
 
 ---
 
@@ -92,24 +397,24 @@ python -m pathplunderer -m dir -u https://target.com
 
 ```text
 PathPlunderer/
-├── PathPlunderer.py            # Backwards-compatible CLI launcher & facade
+├── PathPlunderer.py            # Backwards-compatible CLI launcher & symbol facade
 ├── setup.py                    # Cross-platform package installer (`pathplunderer` CLI)
 ├── pyproject.toml              # PEP 517 build configuration
 ├── MANIFEST.in                 # Source/wheel package data manifest
 ├── pathplunderer/
 │   ├── __main__.py             # `python -m pathplunderer` entrypoint
-│   ├── version.py              # Version metadata (v4.3) & dual-mode self-update
-│   ├── cli.py                  # Per-mode CLI parsers, help screens & dispatcher
-│   ├── config.py               # Wordlist, pattern & Wordlists/ resolution
-│   ├── constants.py            # Defaults, patterns, signatures & probe/bypass lists
-│   ├── output.py               # Banner, ANSI-aware help formatter, ScanResult & exports
+│   ├── version.py              # Version metadata (v4.3) & dual-mode self-update (with Linux --break-system-packages)
+│   ├── cli.py                  # Per-mode CLI parsers, ANSI-aligned help screens & dispatcher
+│   ├── config.py               # Wordlist, pattern & cross-install Wordlists/ resolution
+│   ├── constants.py            # Defaults, signatures, smart-skip rules & probe/bypass lists
+│   ├── output.py               # Banner, ANSI-aware help formatter, ScanResult & JSONL/CSV/JSON exports
 │   ├── exceptions.py           # Typed configuration, dependency & connection errors
 │   ├── core/
 │   │   ├── url_utils.py        # Canonical URL normalization, resolution & context expansion
 │   │   ├── deduplication.py    # Thread-safe endpoint, parse, report & redirect loop registry
 │   │   ├── rate_limiter.py     # Global rate limiting, 429/503 Retry-After & timeout backoff
-│   │   ├── http_client.py      # Thread-local sessions & bounded response reads
-│   │   ├── response_analyzer.py# Multi-probe soft-404/wildcard calibration & secrets
+│   │   ├── http_client.py      # Thread-local sessions, pause/cancel hooks & bounded reads
+│   │   ├── response_analyzer.py# Multi-probe soft-404/wildcard calibration & 40+ secret patterns
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
 │       ├── dir/                # scanner, recursion, crawler, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
@@ -118,8 +423,8 @@ PathPlunderer/
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
-├── Wordlists/
-├── tests/                      # Automated pytest suite
+├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
+├── tests/                      # 65 offline pytest tests using local HTTP fixtures & mocks
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md
@@ -128,111 +433,28 @@ PathPlunderer/
 
 ---
 
-## 🗺️ Modes
+## 📂 Bundled Wordlists
 
-```text
-python PathPlunderer.py -m <mode> [options]
-python PathPlunderer.py -m <mode> --help
-```
+All 73 wordlists live in `Wordlists/` and are bundled when installed via `setup.py` / `pip`. `Wordlists/common.txt` is **auto-loaded** in `dir` mode when `-w` is omitted.
 
-| Mode | 💡 What it does |
-|------|----------------|
-| 🗂️ `dir` | Directory & file brute-force — recursive crawl, multi-context crawl/probe, 403 Bypass, Param Miner, Wayback, Secrets, WP detection |
-| 🌐 `subdomain` | DNS subdomain enumeration (`udp`/`tcp` + CNAME + wildcard check) |
-| 🖥️ `vhost` | Virtual host discovery via `Host:` header manipulation |
-| 🎯 `fuzz` | URL path/query, body (`raw`/`urlencoded`/`json`), header & cookie fuzzer — replaces `FUZZ` keyword anywhere |
-| ☁️ `cloud` | Multi-cloud bucket enum — AWS S3 · GCP Storage · Azure Blob & DNS |
-| 🔑 `xmlrpc` | WordPress XML-RPC credential validation via `xmlrpc.php` |
-
----
-
-## 🧠 What's New in v4.3 (Directory Discovery & Crawling)
-
-### 🧭 Multi-Path Contexts (`--crawl-path` & `--probe-path`)
-
-By default, PathPlunderer resolves discovered endpoints in their **original source-page URL context** (for crawling) and **target/scanned directory context** (for probing) without flattening paths to the domain root. You can also specify repeatable alternative path contexts independently for crawl-derived and probe-derived endpoints:
-
-- `--crawl-path PATH`: Additional path context for endpoints discovered through crawling. Can be specified multiple times.
-- `--probe-path PATH`: Additional path context for endpoints discovered through probing. Can be specified multiple times (also auto-enables probing).
-
-```bash
-# Default source-page context only
-python PathPlunderer.py -m dir -u https://example.com
-
-# Check crawl-discovered endpoints at original path + /secure and /portal
-python PathPlunderer.py -m dir -u https://example.com/app/ \
-    --crawl-path /secure \
-    --crawl-path /portal
-
-# Check probe-discovered endpoints at target context + /admin and /internal
-python PathPlunderer.py -m dir -u https://example.com \
-    --probe-path /admin \
-    --probe-path /internal
-
-# Combine independent crawl & probe contexts with case-sensitive path matching
-python PathPlunderer.py -m dir -u https://example.com \
-    --crawl-path /secure \
-    --probe-path /admin \
-    --case-sensitive-paths
-```
-
-### 🔁 Case-Insensitive Smart Recursion & `--case-sensitive-paths`
-
-Smart recursion canonicalizes directory URLs (normalizing casing, trailing slashes, dot segments `.` / `..`, redundant slashes `//`, default ports, and percent-encodings) so `/Admin/`, `/admin/`, and `/ADMIN/` schedule **only one** recursive scan by default while preserving the original display URL.
-
-- Pass `--case-sensitive-paths` when targeting servers with case-sensitive routing where case variants should be scanned independently.
-- Pass `--debug-recursion` to print detailed logs showing why each directory candidate was queued or skipped and which signal (`wordlist`, `redirect`, `crawl`, `parent_path`, `dir_listing`) discovered it.
-
-### 🕷️ Live Queue-Based Recursive Crawler
-
-The crawler now operates as a controlled concurrent queue (`--depth`, `--max-crawl-pages`, `--max-crawl-requests`, redirect-loop protection, same-origin scope, bounded response size `--resp-limit`, and `429`/`503` `Retry-After` adaptive pacing). Newly discovered nested links (`A -> B -> C -> D`) are queued and processed immediately, with full deduplication and source-page/depth metadata.
-
-### 📂 Directory Listing Detection Without Uncontrolled Crawling
-
-Open directory indexes (`Index of /`, `Directory listing for /`, Apache/Nginx/Python/IIS autoindex pages) are detected, reported, and parsed locally to record visible file and directory entries **without** recursively spidering or issuing per-file HTTP requests by default. Use `--list-dir` when you explicitly want PathPlunderer to `HEAD`-check each listed item.
-
-### 💾 Export, Output & Checkpoints
-
-- `--jsonl FILE` — Export discovered endpoints as JSON Lines
-- `--csv FILE` — Export discovered endpoints as CSV
-- `--save-state FILE` / `--resume FILE` — Save and resume directory/crawl checkpoint state
-- `--no-status` — Omit HTTP status code column in output (with ANSI-aligned help menus across all 6 modes)
-
-### 🛑 Interactive Ctrl+C Control (Skip Dir vs Stop Completely)
-
-Pressing `Ctrl+C` during `dir` mode pauses worker threads cleanly and prompts you for full control:
-
-- `[s]` **Skip this directory** (or current post-dir phase) — stops scanning the current directory immediately and advances to the next queued directory
-- `[q]` **Stop scan completely** — saves any checkpoint (`--save-state`), writes report exports (`-o`/`--json`/`--jsonl`/`--csv`), prints the summary, and exits cleanly
-- `[c]` **Continue** — resumes scanning the current directory from where it paused
-- Pressing `Ctrl+C` a second time at the prompt aborts the entire scan immediately.
-
----
-
-## 🔁 Smart Recursion *(default — no flag needed)*
-
-| ⛔ Skipped (static assets) | ✅ Recursed into |
-|---------------------------|----------------|
-| `/images/` `/img/` `/css/` `/fonts/` | `/api/` `/admin/` `/js/` |
-| `/icons/` `/sprites/` `/thumbnails/` | `/v1/` `/v2/` `/uploads/` |
-| `/videos/` `/audio/` `/gfx/` | `/config/` `/backup/` `/docs/` |
-
-```bash
-# Smart recurse — default, no flag needed
-python PathPlunderer.py -m dir -u https://target.com -w Wordlists/big.txt
-
-# Full recurse — go into every discovered directory
-python PathPlunderer.py -m dir -u https://target.com -w Wordlists/big.txt --recurse
-
-# Flat scan — no recursion at all
-python PathPlunderer.py -m dir -u https://target.com -w Wordlists/big.txt --no-recurse
-```
+| 📄 File | 🎯 Best For |
+|---|---|
+| `Wordlists/common.txt` | Fast default scan (auto-loaded) |
+| `Wordlists/small.txt` / `Wordlists/big.txt` | Quick or wide dir brute-force |
+| `Wordlists/directory-list-2.3-small.txt` / `medium.txt` / `big.txt` | Classic DirBuster directory enumeration |
+| `Wordlists/raft-large-words.txt` / `raft-medium-directories.txt` | High-yield RAFT directory & file discovery |
+| `Wordlists/subdomains-top1million-5000.txt` / `20000.txt` / `110000.txt` | Subdomain brute-forcing |
+| `Wordlists/vhosts.txt` | Virtual host discovery |
+| `Wordlists/api-endpoints.txt` / `swagger.txt` / `graphql.txt` | API, OpenAPI & GraphQL fuzzing |
+| `Wordlists/fuzz-Bo0oM.txt` | General fuzz payloads |
+| `Wordlists/cloud_mutations.txt` | Cloud bucket keyword mutations |
+| `Wordlists/wordpress.fuzz.txt` / `wp-plugins.fuzz.txt` / `Drupal.txt` / `SAP-wordlist.txt` | CMS & enterprise stack paths |
 
 ---
 
 ## 🧪 Automated Testing
 
-Run the local-fixture `pytest` suite (no live external targets):
+Run the complete local-fixture `pytest` suite (zero live external targets hit):
 
 ```bash
 python -m pytest tests
@@ -242,7 +464,7 @@ python -m pytest tests
 
 ## ⚠️ Legal
 
-For **authorized security testing only**. Ensure you have explicit written permission before scanning any system. The author is not responsible for misuse.
+For **authorized security testing only**. Ensure you have explicit written permission before scanning or testing any system. The author is not responsible for misuse.
 
 ---
 

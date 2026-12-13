@@ -11,7 +11,7 @@ All notable changes to PathPlunderer are documented in this file.
   - `pathplunderer/modes/` (`dir/` subpackage + `subdomain.py`, `vhost.py`, `fuzz.py`, `cloud.py`, `xmlrpc.py`)
 - Preserved `PathPlunderer.py` at the project root as a backwards-compatible CLI launcher and symbol facade.
 - Added `setup.py`, `pyproject.toml`, `MANIFEST.in`, and `pathplunderer/__main__.py` so PathPlunderer can be installed cleanly on Linux and Windows as the `pathplunderer` CLI command (`pip install .`, `pip install -e .`, `python setup.py install`, `python -m pathplunderer`) as well as executed directly via `python PathPlunderer.py`.
-- Updated `--update` (`_do_self_update`) to check remote version before downloading archives, refuse legacy single-file overwrites, support clean `git pull --ff-only` checkouts, rollback-protected archive updates for `PathPlunderer.py` checkouts, and `pip` upgrades for `setup.py`-installed environments.
+- Updated `--update` (`_do_self_update`) to check remote version before downloading archives, refuse legacy single-file overwrites, support clean `git pull --ff-only` checkouts, rollback-protected archive updates for `PathPlunderer.py` checkouts, and `pip` upgrades for `setup.py`-installed environments (automatically passing `--break-system-packages` on Linux PEP 668 distros with fallback for older `pip`).
 - Improved graceful handling when optional dependencies (`colorama`, `tqdm`, `dnspython`, `requests`) are absent.
 
 ### Directory Mode Enhancements
@@ -34,7 +34,7 @@ All notable changes to PathPlunderer are documented in this file.
 - **CLI & Help**: Fixed ANSI escape-sequence width miscalculation in `PPHelpFormatter` so all six mode help menus align uniformly, and completed missing `fuzz` help descriptions.
 
 ### Testing
-- Added a 65-test `pytest` suite (`tests/`) covering URL utilities, smart recursion, recursive crawling, crawl/probe path contexts, directory listings, interactive `Ctrl+C` skip/stop/continue controls, CLI compatibility matrix and local-fixture validation across all six modes, reliability edge cases, missing optional dependencies, and safe self-update behavior.
+- Added a comprehensive `pytest` suite (`tests/`) covering URL utilities, smart recursion, recursive crawling, crawl/probe path contexts, directory listings, interactive `Ctrl+C` skip/stop/continue controls, CLI compatibility matrix and local-fixture validation across all six modes, reliability edge cases, missing optional dependencies, and safe self-update behavior (including Linux `--break-system-packages` fallback).
 
 ## [4.2] - Previous Release
 - Single-file PathPlunderer with `dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, and `xmlrpc` modes, smart recursion, 403 bypass, parameter mining, deep secrets crawl, WordPress detection, and Wayback integration.

@@ -162,16 +162,23 @@ def _update_pip_installation(src_root: Path, remote_ver: Optional[str]) -> bool:
         print("  [UPDATE] Update archive lacks setup.py/pyproject.toml — cannot upgrade package install.")
         return False
 
-    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--no-build-isolation", str(src_root)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    base_flags: list[str] = ["--break-system-packages"] if sys.platform.startswith("linux") else []
+
+    def _run_pip(extra_flags: list[str]) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", *extra_flags, str(src_root)]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+
+    proc = _run_pip([*base_flags, "--no-build-isolation"])
     if proc.returncode != 0:
-        # Retry with standard isolation (in case build deps aren't preinstalled) or --user if permission denied
-        err_low = (proc.stderr or "").lower()
+        err_low = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+        retry_flags = list(base_flags)
+        if "no such option: --break-system-packages" in err_low and "--break-system-packages" in retry_flags:
+            retry_flags.remove("--break-system-packages")
+        elif ("externally-managed-environment" in err_low or "break-system-packages" in err_low) and "--break-system-packages" not in retry_flags:
+            retry_flags.append("--break-system-packages")
         if "permission" in err_low or "access is denied" in err_low:
-            cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--user", str(src_root)]
-        else:
-            cmd = [sys.executable, "-m", "pip", "install", "--upgrade", str(src_root)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            retry_flags.append("--user")
+        proc = _run_pip(retry_flags)
 
     if proc.returncode == 0:
         ver_label = remote_ver or "latest"
