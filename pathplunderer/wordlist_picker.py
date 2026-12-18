@@ -1,4 +1,4 @@
-"""Interactive loxs-inspired CLI wordlist browser, path completer, and mode selector."""
+"""Interactive loxs-inspired CLI wordlist browser, Tab-completer, and mode selector."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import glob
 import os
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .config import find_wordlists_dir, list_bundled_wordlists, resolve_wordlist_path
 from .output import Fore, Style, divider, tqdm
@@ -116,12 +116,150 @@ def count_wordlist_stats(path: Path) -> Tuple[int, str]:
         data = path.read_bytes()
     except OSError:
         return 0, "0 B"
-    lines = sum(1 for ln in data.splitlines() if ln.strip())
+    if not data:
+        return 0, "0 B"
+    if len(data) < 512 * 1024:
+        lines = sum(1 for ln in data.splitlines() if ln.strip())
+    else:
+        lines = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
     return lines, _fmt_size(len(data))
+
+
+def build_wordlist_suggestions(
+    mode: str = "dir",
+    wl_files: Optional[List[Path]] = None,
+) -> List[Tuple[str, str]]:
+    """Build ordered (filename, metadata) suggestion entries with recommended lists first."""
+    files = list_bundled_wordlists() if wl_files is None else wl_files
+    rec_names = [n.lower() for n in _MODE_RECOMMENDED.get(mode, [])]
+    rec_rank = {name: idx for idx, name in enumerate(rec_names)}
+
+    ordered = sorted(
+        files,
+        key=lambda p: (
+            0 if p.name.lower() in rec_rank else 1,
+            rec_rank.get(p.name.lower(), 999),
+            p.name.lower(),
+        ),
+    )
+
+    suggestions: List[Tuple[str, str]] = []
+    for p in ordered:
+        entries, sz = count_wordlist_stats(p)
+        cat = categorize_wordlist(p.name)
+        prefix = "recommended · " if p.name.lower() in rec_rank else f"{cat} · "
+        suggestions.append((p.name, f"{prefix}{entries:,} words ({sz})"))
+    return suggestions
+
+
+def _iter_matching_suggestions(
+    raw: str,
+    bundled_entries: List[Tuple[str, str]],
+    *,
+    explicit_tab: bool,
+    suppress_shortcuts: bool,
+) -> List[Tuple[str, str]]:
+    """Return ordered (name, meta) completions matching user input or all entries on Tab."""
+    if not raw:
+        return bundled_entries if explicit_tab else []
+
+    if suppress_shortcuts and not explicit_tab:
+        if raw.isdigit() or raw.lower() in ("a", "p", "q", "r"):
+            return []
+
+    low = raw.lower()
+    prefix_hits: List[Tuple[str, str]] = []
+    substr_hits: List[Tuple[str, str]] = []
+    seen: set[str] = set()
+
+    for name, meta in bundled_entries:
+        nl = name.lower()
+        if nl.startswith(low):
+            prefix_hits.append((name, meta))
+            seen.add(nl)
+        elif low in nl:
+            substr_hits.append((name, meta))
+            seen.add(nl)
+
+    fuzzy_hits: List[Tuple[str, str]] = []
+    if len(low) >= 2:
+        for name, meta in bundled_entries:
+            nl = name.lower()
+            if nl in seen:
+                continue
+            it = iter(nl)
+            if all(ch in it for ch in low):
+                fuzzy_hits.append((name, meta))
+
+    return prefix_hits + substr_hits + fuzzy_hits
+
+
+def create_wordlist_completer(
+    bundled_entries: List[Tuple[str, str]],
+    *,
+    suppress_shortcuts: bool = False,
+) -> Any:
+    """Create a prompt_toolkit Completer that yields all bundled wordlists + filesystem paths on Tab."""
+    from prompt_toolkit.completion import Completer, Completion, PathCompleter
+
+    path_completer = PathCompleter(expanduser=True)
+
+    class _WordlistAndPathCompleter(Completer):
+        def get_completions(self, document: Any, complete_event: Any) -> Iterable[Completion]:
+            text = document.text_before_cursor
+            raw = text.lstrip()
+            leading_ws = len(text) - len(raw)
+            start_pos = -(len(text) - leading_ws)
+
+            explicit_tab = bool(getattr(complete_event, "completion_requested", False))
+            has_path_sep = any(sep in raw for sep in ("/", "\\", "~", ":"))
+
+            if has_path_sep:
+                # If user typed 'Wordlists/<partial>' also offer matching bundled lists
+                if raw.lower().startswith(("wordlists/", "wordlists\\")):
+                    sub = raw.split("/", 1)[-1].split("\\", 1)[-1]
+                    for name, meta in _iter_matching_suggestions(
+                        sub, bundled_entries, explicit_tab=True, suppress_shortcuts=False
+                    ):
+                        yield Completion(
+                            name,
+                            start_position=start_pos,
+                            display=name,
+                            display_meta=meta,
+                        )
+                yield from path_completer.get_completions(document, complete_event)
+                return
+
+            matches = _iter_matching_suggestions(
+                raw,
+                bundled_entries,
+                explicit_tab=explicit_tab,
+                suppress_shortcuts=suppress_shortcuts,
+            )
+            for name, meta in matches:
+                yield Completion(
+                    name,
+                    start_position=start_pos,
+                    display=name,
+                    display_meta=meta,
+                )
+
+            # Also include local directory files/subdirs (loxs PathCompleter behavior)
+            if explicit_tab or len(raw) >= 1 and not (suppress_shortcuts and raw.isdigit()):
+                yield from path_completer.get_completions(document, complete_event)
+
+    return _WordlistAndPathCompleter()
 
 
 def print_bundled_wordlists(no_color: bool = False) -> None:
     """Print categorized list of all bundled wordlists and cross-directory usage tips."""
+    try:
+        _print_bundled_wordlists_inner(no_color=no_color)
+    except BrokenPipeError:
+        pass
+
+
+def _print_bundled_wordlists_inner(no_color: bool = False) -> None:
     cyn = "" if no_color else (Fore.CYAN + Style.BRIGHT)
     grn = "" if no_color else Fore.GREEN
     yel = "" if no_color else Fore.YELLOW
@@ -170,7 +308,7 @@ def print_bundled_wordlists(no_color: bool = False) -> None:
     tqdm.write(f"  {cyn}Quick usage from ANY directory:{rst}")
     tqdm.write("    pathplunderer -m dir -u https://target.com                    (auto-loads common.txt)")
     tqdm.write("    pathplunderer -m dir -u https://target.com -w big.txt         (use any bundled name directly)")
-    tqdm.write("    pathplunderer -m dir -u https://target.com -w ?               (interactive wordlist chooser)")
+    tqdm.write("    pathplunderer -m dir -u https://target.com -w ?               (interactive chooser + Tab completions)")
     tqdm.write(divider("═", color=Fore.CYAN, no_color=no_color))
 
 
@@ -178,29 +316,22 @@ def _prompt_with_tab_completion(
     prompt_text: str,
     *,
     mode: str = "path",
-    extra_words: Optional[List[str]] = None,
+    bundled_entries: Optional[List[Tuple[str, str]]] = None,
 ) -> str:
-    """Prompt user with optional prompt_toolkit PathCompleter or stdlib readline when interactive."""
+    """Prompt user with loxs-style prompt_toolkit Tab completion (falling back to readline/input)."""
     use_native_tui = sys.stdin.isatty() and builtins.input is _ORIG_BUILTIN_INPUT
+    entries = bundled_entries or []
+    all_names = [name for name, _ in entries]
 
     if use_native_tui:
         try:
-            from prompt_toolkit import prompt as _pt_prompt  # type: ignore[import-not-found]
-            from prompt_toolkit.completion import (  # type: ignore[import-not-found]
-                FuzzyCompleter,
-                PathCompleter,
-                WordCompleter,
-                merge_completers,
-            )
+            from prompt_toolkit import prompt as _pt_prompt
 
-            completer: object
-            if mode == "path":
-                completer = PathCompleter(expanduser=True)
-            else:
-                path_comp = PathCompleter(expanduser=True)
-                word_comp = FuzzyCompleter(WordCompleter(extra_words or [], ignore_case=True))
-                completer = merge_completers([word_comp, path_comp])
-            return _pt_prompt(prompt_text, completer=completer)  # type: ignore[arg-type]
+            completer = create_wordlist_completer(
+                entries,
+                suppress_shortcuts=(mode == "menu"),
+            )
+            return _pt_prompt(prompt_text, completer=completer)
         except Exception:
             pass
 
@@ -209,17 +340,21 @@ def _prompt_with_tab_completion(
 
             prev_completer = readline.get_completer()
             prev_delims = readline.get_completer_delims()
-            bundled = list(extra_words or [])
 
             def _complete(text: str, state: int) -> Optional[str]:
                 matches: List[str] = []
-                if mode == "menu" and text:
-                    matches.extend(w for w in bundled if w.lower().startswith(text.lower()))
+                if not any(sep in text for sep in ("/", "\\", "~")):
+                    if text == "":
+                        matches.extend(all_names)
+                    else:
+                        low = text.lower()
+                        matches.extend(w for w in all_names if low in w.lower())
                 expanded = os.path.expanduser(text)
                 for p in glob.glob(expanded + "*"):
                     if os.path.isdir(p) and not p.endswith(os.sep):
                         p += os.sep
-                    matches.append(p)
+                    if p not in matches:
+                        matches.append(p)
                 return matches[state] if state < len(matches) else None
 
             readline.set_completer_delims(" \t\n;")
@@ -243,9 +378,10 @@ def _prompt_custom_wordlist_path(
     *,
     label: str = "wordlist",
     no_color: bool = False,
+    bundled_entries: Optional[List[Tuple[str, str]]] = None,
     input_fn: Optional[Callable[[str], str]] = None,
 ) -> Optional[str]:
-    """LOXS-inspired custom file path prompt with validation and retry."""
+    """LOXS-inspired file path prompt with Tab completion (bundled wordlists + paths) and retry."""
     cyn = "" if no_color else Fore.CYAN
     yel = "" if no_color else Fore.YELLOW
     grn = "" if no_color else Fore.GREEN
@@ -255,11 +391,12 @@ def _prompt_custom_wordlist_path(
     while True:
         try:
             if input_fn is not None:
-                raw = input_fn(f"  [?] Enter {label} path (or bundled name, empty to go back): ")
+                raw = input_fn(f"  [?] Enter path to {label} (Tab for all wordlists/paths, empty to go back): ")
             else:
                 raw = _prompt_with_tab_completion(
-                    f"  [?] Enter {label} path (Tab to autocomplete, empty to go back): ",
+                    f"  [?] Enter path to {label} (Tab for all wordlists/paths, empty to go back): ",
                     mode="path",
+                    bundled_entries=bundled_entries,
                 )
         except (EOFError, KeyboardInterrupt):
             return None
@@ -302,20 +439,25 @@ def choose_wordlist_interactive(
     wl_dir = find_wordlists_dir()
     all_files = list_bundled_wordlists()
     by_name = {p.name.lower(): p for p in all_files}
-    all_names = [p.name for p in all_files]
+    bundled_entries = build_wordlist_suggestions(mode, all_files)
 
     rec_names = _MODE_RECOMMENDED.get(mode, [])
     rec_files = [by_name[n.lower()] for n in rec_names if n.lower() in by_name]
     if not rec_files and all_files and mode != "xmlrpc":
         rec_files = all_files[:10]
 
-    # When there are no bundled recommendations (e.g. xmlrpc passwords), jump nicely with option info
+    # When there are no bundled recommendations (e.g. xmlrpc passwords), still offer Tab-completing all lists/paths
     if not all_files or (mode == "xmlrpc" and not rec_files):
         tqdm.write(f"\n{cyn}  ╔══ WORDLIST SELECTOR ({mode} mode — {label}) ══╗{rst}")
         chosen = (
             custom_path_fn()
             if custom_path_fn is not None
-            else _prompt_custom_wordlist_path(label=label, no_color=no_color, input_fn=input_fn)
+            else _prompt_custom_wordlist_path(
+                label=label,
+                no_color=no_color,
+                bundled_entries=bundled_entries,
+                input_fn=input_fn,
+            )
         )
         return None if not chosen else chosen
 
@@ -352,19 +494,24 @@ def choose_wordlist_interactive(
 
         tqdm.write(divider("─", color=Fore.CYAN, no_color=no_color))
         tqdm.write(
-            f"  {cyn_n}[a]{rst} Browse all {len(all_files)} lists  "
-            f"{cyn_n}[/term]{rst} Filter (e.g. /raft)  "
-            f"{cyn_n}[p]{rst} Custom path (Tab complete)  "
+            f"  {cyn_n}[Tab]{rst} Suggest all {len(all_files)} wordlists & paths  "
+            f"{cyn_n}[a]{rst} List all  "
+            f"{cyn_n}[/term]{rst} Filter  "
+            f"{cyn_n}[p]{rst} Custom path  "
             f"{red}[q]{rst} Cancel"
         )
         default_hint = " (default: 1)" if (allow_empty_default and displayed) else ""
-        prompt_str = f"  Select [1-{len(displayed) or 1} / a / /filter / p / path]{default_hint}: "
+        prompt_str = f"  Select [1-{len(displayed) or 1} / Tab / a / p / path]{default_hint}: "
 
         try:
             if input_fn is not None:
                 raw = input_fn(prompt_str)
             else:
-                raw = _prompt_with_tab_completion(prompt_str, mode="menu", extra_words=all_names)
+                raw = _prompt_with_tab_completion(
+                    prompt_str,
+                    mode="menu",
+                    bundled_entries=bundled_entries,
+                )
         except (EOFError, KeyboardInterrupt):
             tqdm.write("")
             return None
@@ -396,7 +543,12 @@ def choose_wordlist_interactive(
             picked = (
                 custom_path_fn()
                 if custom_path_fn is not None
-                else _prompt_custom_wordlist_path(label=label, no_color=no_color, input_fn=input_fn)
+                else _prompt_custom_wordlist_path(
+                    label=label,
+                    no_color=no_color,
+                    bundled_entries=bundled_entries,
+                    input_fn=input_fn,
+                )
             )
             if picked is None:
                 return None
@@ -419,7 +571,7 @@ def choose_wordlist_interactive(
             showing_all = False
             continue
 
-        # Direct path or bundled filename entered straight at prompt (loxs-style fast entry)
+        # Direct path or bundled filename entered straight at prompt (loxs-style Tab pick)
         direct = resolve_wordlist_path(ans)
         if direct.is_file():
             entries, sz = count_wordlist_stats(direct)
@@ -428,5 +580,5 @@ def choose_wordlist_interactive(
 
         tqdm.write(
             f"{red}  [!] Invalid option or file not found: {yel}{ans}{rst}\n"
-            f"      Enter 1-{len(displayed) or 1}, 'a' (all), '/keyword' to search, 'p' for custom path, or 'q' to cancel."
+            f"      Press Tab to browse all wordlists, enter 1-{len(displayed) or 1}, 'a', '/keyword', 'p', or 'q'."
         )

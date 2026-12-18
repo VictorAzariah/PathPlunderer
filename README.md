@@ -168,7 +168,7 @@ pathplunderer -m dir -u https://target.com
 python -m pathplunderer -m dir -u https://target.com
 ```
 
-> **Dependencies:** `requests` (required for HTTP modes) · `colorama` · `tqdm` · `dnspython` · `urllib3` (optional dependencies `colorama`, `tqdm`, and `dnspython` degrade gracefully when absent).
+> **Dependencies:** `requests` · `colorama` · `tqdm` · `dnspython` · `urllib3` · `prompt_toolkit` (for `loxs`-style interactive `Tab` wordlist completion; optional UI packages degrade cleanly when absent).
 
 ### Keeping PathPlunderer Updated (`--update`)
 
@@ -443,7 +443,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 71 offline pytest tests using local HTTP fixtures & mocks
+├── tests/                      # 72 offline pytest tests using local HTTP fixtures & mocks
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

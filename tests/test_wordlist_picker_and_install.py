@@ -11,7 +11,12 @@ import pytest
 from pathplunderer import config as config_mod
 from pathplunderer.cli import main as cli_main
 from pathplunderer.modes.dir.scanner import PathPlunderer
-from pathplunderer.wordlist_picker import choose_wordlist_interactive
+from pathplunderer.wordlist_picker import (
+    _iter_matching_suggestions,
+    build_wordlist_suggestions,
+    choose_wordlist_interactive,
+    create_wordlist_completer,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -219,3 +224,38 @@ def test_pip_install_runs_from_unrelated_directory_without_w(make_server, tmp_pa
     )
     assert run_small.returncode == 0, run_small.stderr + run_small.stdout
     assert "/Admin" in out_small.read_text(encoding="utf-8")
+
+
+def test_tab_suggestions_yield_all_bundled_wordlists_and_paths():
+    suggestions = build_wordlist_suggestions("dir")
+    assert len(suggestions) >= 70
+    # Mode-recommended lists appear first on Tab
+    assert suggestions[0][0] == "common.txt"
+    assert "recommended" in suggestions[0][1]
+
+    # Empty Tab gives ALL bundled wordlists; menu shortcut digits don't pop up unsolicited while typing
+    tab_all = _iter_matching_suggestions("", suggestions, explicit_tab=True, suppress_shortcuts=True)
+    assert len(tab_all) == len(suggestions)
+    assert _iter_matching_suggestions("1", suggestions, explicit_tab=False, suppress_shortcuts=True) == []
+
+    # Typing hyphenated prefix 'raft-' matches raft lists cleanly
+    raft_hits = _iter_matching_suggestions("raft-", suggestions, explicit_tab=True, suppress_shortcuts=True)
+    assert any(name == "raft-large-words.txt" for name, _ in raft_hits)
+
+    # If prompt_toolkit is available, verify Completer yields all lists on Document("") Tab and preserves '-' prefixes
+    try:
+        from prompt_toolkit.completion import CompleteEvent
+        from prompt_toolkit.document import Document
+    except ImportError:
+        return
+
+    completer = create_wordlist_completer(suggestions, suppress_shortcuts=True)
+    comps = list(completer.get_completions(Document(""), CompleteEvent(completion_requested=True)))
+    comp_names = [c.text for c in comps]
+    assert "common.txt" in comp_names
+    assert "raft-large-words.txt" in comp_names
+    assert "subdomains-top1million-5000.txt" in comp_names
+
+    # Hyphenated typing preserves full replacement start_position
+    raft_comps = list(completer.get_completions(Document("raft-"), CompleteEvent(completion_requested=True)))
+    assert any(c.text == "raft-large-words.txt" and c.start_position == -5 for c in raft_comps)

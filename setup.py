@@ -50,6 +50,7 @@ requirements = [
     "tqdm>=4.64",
     "dnspython>=2.3",
     "urllib3>=1.26.16",
+    "prompt_toolkit>=3.0",
 ]
 
 setup(
