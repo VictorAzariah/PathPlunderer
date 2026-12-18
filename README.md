@@ -22,7 +22,7 @@
 [![Version](https://img.shields.io/badge/version-4.3.1-FF1493?style=plastic&logo=github&logoColor=white)](https://github.com/VictorAzariah/PathPlunderer/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-00C853?style=plastic&logo=linux&logoColor=white)]()
 
-*Inspired by [gobuster](https://github.com/OJ/gobuster) · [feroxbuster](https://github.com/epi052/feroxbuster) · [cloud_enum](https://github.com/initstring/cloud_enum) · [lazys3](https://github.com/nahamsec/lazys3) · [SecLists](https://github.com/danielmiessler/SecLists)*
+*Inspired by [gobuster](https://github.com/OJ/gobuster) · [feroxbuster](https://github.com/epi052/feroxbuster) · [loxs](https://github.com/coffinxp/loxs) · [cloud_enum](https://github.com/initstring/cloud_enum) · [lazys3](https://github.com/nahamsec/lazys3) · [SecLists](https://github.com/danielmiessler/SecLists)*
 
 </div>
 
@@ -81,11 +81,18 @@ Instead of piping output between five unrelated scripts, PathPlunderer executes 
 - **`--wayback`**: Surfaces archived URLs via the Wayback CDX API with optional live verification.
 - **Six Built-In Modes (`dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, `xmlrpc`)** + **73 bundled wordlists** inside `Wordlists/` (`common.txt` loads automatically when `-w` is omitted).
 
+### 5. Bundled Wordlists Everywhere & `loxs`-Style `Tab` CLI Selector (`-w ?` / `--cw` / `--wordlists`)
+Unlike tools that force you to memorize SecLists paths on disk every scan:
+- **Works From Any Directory On Any OS**: All 73 curated wordlists ship directly inside the installed package (`site-packages/pathplunderer/Wordlists/`) — running `pathplunderer -m dir -u https://target.com` or `-w big.txt` / `-w common.txt` works cleanly from `/tmp`, `~`, or `C:\` on Linux, Windows, and macOS without `"common.txt not found"` errors.
+- **Interactive Wordlist Menu & `Tab`-Key All-List Suggestions (`prompt_toolkit`)**: Inspired by [`coffinxp/loxs`](https://github.com/coffinxp/loxs), use `-w ?`, `--cw` / `--choose-wordlist` (or simply omit `-w` interactively in `subdomain`, `vhost`, `fuzz`, or `-P` in `xmlrpc`) and press **`Tab`** to pop open a live dropdown showing **all 73 bundled wordlists** (recommended lists first, with word counts and sizes) alongside Tab-completed filesystem paths (`~/`, `/`, `.\`).
+- **One-Command Catalog Browser**: Run `pathplunderer --wordlists` anywhere to inspect all 73 bundled lists grouped by category.
+
 ### Side-by-Side Comparison
 
 | Capability | PathPlunderer v4.3.1 | Gobuster | Dirsearch | ffuf | Feroxbuster |
 |---|---|---|---|---|---|
 | Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
+| **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** (`-w ?` / `--cw`) | ✅ Auto-resolved anywhere | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
 | **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
 | **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
 | Live Queue Recursive **HTML/JS/CSS/Sitemap Crawler** | ✅ Built-in | ❌ | ❌ | ❌ | ✅ Link extraction |
@@ -489,5 +496,5 @@ For **authorized security testing only**. Ensure you have explicit written permi
 
 <div align="center">
 <i>PathPlunderer v4.3.1 · by Victor Azariah</i><br/>
-<i>Inspired by gobuster · feroxbuster · cloud_enum · lazys3 · SecLists</i>
+<i>Inspired by gobuster · feroxbuster · loxs · cloud_enum · lazys3 · SecLists</i>
 </div>
