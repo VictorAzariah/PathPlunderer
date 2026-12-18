@@ -207,6 +207,24 @@ While running directory busting or post-discovery phases (`Probe`, `Param Mining
 - Enter **`q`** (or press **`Ctrl+C` twice**) to stop the entire scan immediately while preserving `-o`/`--json`/`--jsonl`/`--csv` outputs and `--save-state` checkpoints.
 - Enter **`c`** to resume right where it paused without dropping any entries.
 
+### Interactive Wordlist Selector & Cross-Directory Usage (`--cw` / `-w ?` / `--wordlists`)
+
+After installing PathPlunderer via `pip` / `setup.py`, all 73 bundled wordlists are packaged directly inside the installed library so `pathplunderer` works from **any working directory** on **Linux, Windows, and macOS**:
+
+- **Zero-config default:** Running `pathplunderer -m dir -u https://target.com` from any folder automatically resolves installed `common.txt` (even in Git Bash or non-TTY shells).
+- **Use bundled names anywhere:** Pass bare names like `-w big.txt`, `-w raft-large-words.txt`, or `-w subdomains-top1million-5000.txt` from any directory.
+- **Browse bundled lists:** Run `pathplunderer --wordlists` to view all 73 categorized wordlists with entry counts and file sizes.
+- **Interactive chooser (inspired by [`coffinxp/loxs`](https://github.com/coffinxp/loxs)):** Pass `-w ?` or `--cw` / `--choose-wordlist` in any mode (or omit `-w` interactively in `subdomain`, `vhost`, `fuzz`, or `-P` in `xmlrpc`) to pick from mode-recommended lists, expand all 73 lists (`a`), search (`/keyword`), or enter/Tab-complete a custom path (`p`, with `prompt_toolkit` / `readline` Tab completion):
+
+```bash
+# List all bundled wordlists from anywhere
+pathplunderer --wordlists
+
+# Interactively pick or Tab-complete a wordlist before scanning
+pathplunderer -m dir -u https://target.com -w ?
+pathplunderer -m subdomain --domain target.com --cw
+```
+
 ---
 
 ### 1. 🗂️ Directory & Crawl Mode (`-m dir`)
@@ -406,6 +424,7 @@ PathPlunderer/
 │   ├── version.py              # Version metadata (v4.3) & dual-mode self-update (with Linux --break-system-packages)
 │   ├── cli.py                  # Per-mode CLI parsers, ANSI-aligned help screens & dispatcher
 │   ├── config.py               # Wordlist, pattern & cross-install Wordlists/ resolution
+│   ├── wordlist_picker.py      # Bundled wordlist browser & loxs-inspired CLI selector
 │   ├── constants.py            # Defaults, signatures, smart-skip rules & probe/bypass lists
 │   ├── output.py               # Banner, ANSI-aware help formatter, ScanResult & JSONL/CSV/JSON exports
 │   ├── exceptions.py           # Typed configuration, dependency & connection errors
@@ -424,7 +443,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 65 offline pytest tests using local HTTP fixtures & mocks
+├── tests/                      # 71 offline pytest tests using local HTTP fixtures & mocks
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

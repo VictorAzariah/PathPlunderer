@@ -101,7 +101,7 @@ class PathPlunderer:
     def __init__(
         self,
         url: str,
-        wordfile: str = "-",
+        wordfile: Optional[str] = None,
         threads: int = DEFAULT_THREADS,
         exts: Optional[list] = None,
         logfile: Optional[str] = None,
@@ -193,22 +193,32 @@ class PathPlunderer:
     ) -> None:
         # ── Wordlist loading ──
         self.wordlist: List[str] = []
+        skip_wordlist = bool(bypass_only or wayback_only or (wayback_all and not wayback))
         if wordfile and wordfile != "-":
             wordfile = normalize_cli_path(wordfile) or wordfile
 
         default_wl = resolve_default_wordlist()
-        if wordfile == "-" and default_wl.exists() and not bypass_only:
+        if wordfile is None and not skip_wordlist:
+            if default_wl.is_file():
+                wordfile = str(default_wl)
+            else:
+                raise ValueError(
+                    f"No wordlist specified and default common.txt not found (checked {default_wl}).\n"
+                    "  Use -w <file>, -w ? to choose interactively, or --list-wordlists."
+                )
+
+        if wordfile == "-" and default_wl.is_file() and not skip_wordlist:
             if sys.stdin.isatty():
                 wordfile = str(default_wl)
 
-        if not bypass_only:
+        if not skip_wordlist and wordfile is not None:
             if wordfile == "-":
                 if not sys.stdin.isatty():
                     self.wordlist = [line.strip() for line in sys.stdin if line.strip()]
                 else:
                     raise ValueError(
                         f"No wordlist specified and default not found at {default_wl}.\n"
-                        "  Use -w <file>  or create Wordlists/common.txt next to PathPlunderer."
+                        "  Use -w <file>  or pass -w ? to choose interactively."
                     )
             else:
                 self.wordlist = load_wordlist(

@@ -90,14 +90,16 @@ class XmlRpcScanner:
         if not passfile or not str(passfile).strip():
             raise ValueError("Password or password list (-P/--password) is required.")
 
-        if os.path.exists(userfile):
-            with open(userfile, encoding="utf-8", errors="ignore") as f:
+        user_path = os.path.expanduser(userfile)
+        if os.path.exists(user_path):
+            with open(user_path, encoding="utf-8", errors="ignore") as f:
                 self.users = [l.rstrip("\r\n") for l in f if l.strip()]
         else:
             self.users = [userfile]
 
-        if os.path.exists(passfile):
-            with open(passfile, encoding="utf-8", errors="ignore") as f:
+        pass_path = os.path.expanduser(passfile)
+        if os.path.exists(pass_path):
+            with open(pass_path, encoding="utf-8", errors="ignore") as f:
                 # Preserve leading/trailing spaces in passwords while stripping line endings
                 self.passwords = [l.rstrip("\r\n") for l in f if l.rstrip("\r\n") != ""]
         else:

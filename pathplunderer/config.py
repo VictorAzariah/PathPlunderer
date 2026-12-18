@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import site
 import sys
+import sysconfig
 from pathlib import Path
 from typing import List, Optional
 
@@ -14,33 +15,93 @@ def get_project_root() -> Path:
 
 
 def find_wordlists_dir(root: Optional[Path] = None) -> Path:
-    """Locate the Wordlists directory across source checkouts and setup.py/pip installs."""
+    """Locate the Wordlists directory across source checkouts, editable installs, and pip/setup.py installs."""
     pkg_dir = Path(__file__).resolve().parent
     base = root or get_project_root()
 
-    candidates: List[Path] = [
-        base / "Wordlists",
-        base / "wordlists",
+    candidates: List[Path] = []
+    if root is not None:
+        # Respect an explicit root first (e.g., tests or portable archive validation)
+        candidates.extend([base / "Wordlists", base / "wordlists"])
+
+    # Package-internal Wordlists/ (populated by setup.py build_py inside site-packages/pathplunderer/)
+    candidates.extend([
         pkg_dir / "Wordlists",
         pkg_dir / "wordlists",
-        Path(sys.prefix) / "share" / "pathplunderer" / "Wordlists",
-        Path(sys.prefix) / "share" / "pathplunderer" / "wordlists",
-        base / "share" / "pathplunderer" / "Wordlists",
-        Path.cwd() / "Wordlists",
-        Path.cwd() / "wordlists",
-    ]
+        base / "Wordlists",
+        base / "wordlists",
+    ])
 
+    # Data-file share/pathplunderer/Wordlists locations across Linux, macOS, and Windows schemes
+    data_roots: List[Path] = []
     try:
-        user_base = site.getuserbase()
-        if user_base:
-            candidates.append(Path(user_base) / "share" / "pathplunderer" / "Wordlists")
+        active_data = sysconfig.get_path("data")
+        if active_data:
+            data_roots.append(Path(active_data))
+        for scheme in sysconfig.get_scheme_names():
+            try:
+                scheme_data = sysconfig.get_path("data", scheme)
+                if scheme_data:
+                    data_roots.append(Path(scheme_data))
+            except Exception:
+                pass
     except Exception:
         pass
 
-    for candidate in candidates:
-        if candidate.is_dir():
-            return candidate
+    data_roots.extend([Path(sys.prefix), Path(getattr(sys, "base_prefix", sys.prefix)), base])
+    try:
+        user_base = site.getuserbase()
+        if user_base:
+            data_roots.append(Path(user_base))
+    except Exception:
+        pass
+    if not sys.platform.startswith("win"):
+        data_roots.extend([Path("/usr/local"), Path("/usr")])
+
+    for data_root in data_roots:
+        candidates.append(data_root / "share" / "pathplunderer" / "Wordlists")
+        candidates.append(data_root / "share" / "pathplunderer" / "wordlists")
+
+    candidates.extend([
+        Path.cwd() / "Wordlists",
+        Path.cwd() / "wordlists",
+    ])
+
+    seen: set[str] = set()
+    unique_candidates: List[Path] = []
+    for cand in candidates:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            unique_candidates.append(cand)
+
+    # Prefer a directory containing default common.txt first
+    for cand in unique_candidates:
+        if (cand / "common.txt").is_file():
+            return cand
+
+    # Otherwise any directory with at least one wordlist file
+    for cand in unique_candidates:
+        if cand.is_dir():
+            try:
+                if any(p.is_file() for p in cand.iterdir()):
+                    return cand
+            except OSError:
+                pass
+
+    for cand in unique_candidates:
+        if cand.is_dir():
+            return cand
+
     return base / "Wordlists"
+
+
+def list_bundled_wordlists(root: Optional[Path] = None) -> List[Path]:
+    """Return sorted list of bundled wordlist files from the resolved Wordlists directory."""
+    wl_dir = find_wordlists_dir(root)
+    if not wl_dir.is_dir():
+        return []
+    return sorted((p for p in wl_dir.iterdir() if p.is_file()), key=lambda p: p.name.lower())
 
 
 def resolve_default_wordlist(root: Optional[Path] = None) -> Path:
@@ -56,18 +117,28 @@ def normalize_cli_path(raw: Optional[str]) -> Optional[str]:
 
 
 def resolve_wordlist_path(wordfile: str) -> Path:
-    """Resolve a user-supplied wordlist path, falling back to installed Wordlists/ for bundled lists."""
+    """Resolve a user-supplied wordlist path, falling back to installed bundled Wordlists/."""
     norm = normalize_cli_path(wordfile) or wordfile
-    wf = Path(norm)
-    if wf.exists():
+    wf = Path(norm).expanduser()
+    if wf.is_file():
         return wf
 
-    # If user passed e.g. 'Wordlists/big.txt' or 'wordlists/common.txt' from outside repo root
-    parts = wf.parts
-    if len(parts) >= 2 and parts[0].lower() == "wordlists":
-        bundled = find_wordlists_dir().joinpath(*parts[1:])
-        if bundled.exists():
-            return bundled
+    wl_dir = find_wordlists_dir()
+    if wl_dir.is_dir():
+        parts = wf.parts
+        rel_parts = parts[1:] if (len(parts) >= 2 and parts[0].lower() == "wordlists") else parts
+        if rel_parts:
+            bundled = wl_dir.joinpath(*rel_parts)
+            if bundled.is_file():
+                return bundled
+            if len(rel_parts) == 1:
+                target_low = rel_parts[0].lower()
+                try:
+                    for item in wl_dir.iterdir():
+                        if item.is_file() and item.name.lower() == target_low:
+                            return item
+                except OSError:
+                    pass
 
     return wf
 
@@ -93,7 +164,7 @@ def load_wordlist(
             raise ValueError("STDIN: nothing piped.")
     else:
         wf = resolve_wordlist_path(wordfile)
-        if not wf.exists():
+        if not wf.is_file():
             raise FileNotFoundError(f"Wordlist not found: {wordfile}")
         with wf.open(encoding="utf-8", errors="ignore") as fh:
             for raw in fh:
@@ -108,8 +179,8 @@ def load_wordlist(
         words = words[offset:]
 
     if pattern_file:
-        pf = Path(normalize_cli_path(pattern_file) or pattern_file)
-        if not pf.exists():
+        pf = Path(normalize_cli_path(pattern_file) or pattern_file).expanduser()
+        if not pf.is_file():
             raise FileNotFoundError(f"Pattern file not found: {pattern_file}")
         pats = [l.strip() for l in pf.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
         if pats:

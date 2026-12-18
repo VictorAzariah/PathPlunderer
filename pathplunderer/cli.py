@@ -39,6 +39,7 @@ from .modes.vhost import VhostScanner
 from .modes.xmlrpc import XmlRpcScanner
 from .output import Fore, PPHelpFormatter, Style, divider, mode_header, pretty_banner, tqdm
 from .version import VERSION, _do_self_update
+from .wordlist_picker import choose_wordlist_interactive, print_bundled_wordlists
 
 
 def _build_dir_parser() -> argparse.ArgumentParser:
@@ -73,7 +74,9 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--url-file", metavar="FILE", dest="url_file", help="File of URLs, one per line (Windows-friendly)")
 
     g = p.add_argument_group("Wordlist")
-    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", default="-", help="Wordlist path  (- = STDIN)")
+    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", default=None, help="Wordlist path  (- = STDIN, ? = interactive chooser; default: common.txt)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI wordlist selector (loxs-style path/menu)")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("--wo", "--wordlist-offset", metavar="N", dest="wordlist_offset", type=int, default=0, help="Skip first N words  (resume)")
     g.add_argument("-p", "--pattern", metavar="FILE", dest="pattern_file", help="Pattern file for {PATTERN} substitution")
     g.add_argument("-x", "--extensions", metavar="php,html", dest="exts", type=lister, help="File extensions to append to each word")
@@ -209,7 +212,9 @@ def _build_subdomain_parser() -> argparse.ArgumentParser:
     g.add_argument("--domain", "--do", metavar="DOMAIN", dest="domain", required=False, help="Target domain  e.g. example.com  (required)")
 
     g = p.add_argument_group("Wordlist")
-    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Path to wordlist  (- for STDIN)  required")
+    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Path to wordlist  (- = STDIN, ? = interactive chooser)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI wordlist selector")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("--url-file", metavar="FILE", dest="url_file", help="Alternative: file with hostnames/words, one per line")
     g.add_argument("--wo", "--wordlist-offset", metavar="N", dest="wordlist_offset", type=int, default=0, help="Skip first N words  (resume mid-scan)")
     g.add_argument("-p", "--pattern", metavar="FILE", dest="pattern_file", help="Pattern substitution file  ({PATTERN} replaced per word)")
@@ -256,7 +261,9 @@ def _build_vhost_parser() -> argparse.ArgumentParser:
     g.add_argument("--url-file", metavar="FILE", dest="url_file", help="File of URLs, one per line")
 
     g = p.add_argument_group("Wordlist")
-    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Wordlist path  (required)")
+    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Wordlist path  (? = interactive chooser)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI wordlist selector")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("--url-file2", metavar="FILE", dest="wordfile_alt", help="Alternative word source file")
     g.add_argument("--wo", "--wordlist-offset", metavar="N", dest="wordlist_offset", type=int, default=0, help="Skip first N words")
     g.add_argument("-p", "--pattern", metavar="FILE", dest="pattern_file", help="Pattern substitution file")
@@ -323,7 +330,9 @@ def _build_fuzz_parser() -> argparse.ArgumentParser:
     g.add_argument("--url-file", metavar="FILE", dest="url_file", help="File of URL templates, one per line")
 
     g = p.add_argument_group("Wordlist")
-    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Wordlist path  (required)")
+    g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", help="Wordlist path  (? = interactive chooser)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI wordlist selector")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("--wo", "--wordlist-offset", metavar="N", dest="wordlist_offset", type=int, default=0, help="Skip first N words")
     g.add_argument("-p", "--pattern", metavar="FILE", dest="pattern_file", help="Pattern substitution file")
 
@@ -389,7 +398,9 @@ def _build_cloud_parser() -> argparse.ArgumentParser:
     g.add_argument("-kf", "--keyfile", metavar="FILE", dest="keyfile", help="File with one keyword per line")
 
     g = p.add_argument_group("Mutations & Brute-Force")
-    g.add_argument("-M", "--mutations", metavar="FILE", dest="mutations", help="File with name mutations/suffixes  (default: built-in list of variants)")
+    g.add_argument("-M", "--mutations", metavar="FILE", dest="mutations", help="File with name mutations/suffixes  (? = interactive chooser)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI mutations selector")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("-qs", "--quickscan", action="store_true", dest="quickscan", default=False, help="Disable all mutations — test exact keywords only  (fast)")
 
     g = p.add_argument_group("Platform Selection")
@@ -437,7 +448,9 @@ def _build_xmlrpc_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("Credentials")
     g.add_argument("-U", "--username", metavar="USER|FILE", dest="userfile", required=False, help="Single username OR path to username list")
-    g.add_argument("-P", "--password", metavar="FILE", dest="passfile", required=False, help="Path to password list  (required)")
+    g.add_argument("-P", "--password", metavar="FILE", dest="passfile", required=False, help="Path to password list  (? = interactive chooser)")
+    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive password file prompt")
+    g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
 
     g = p.add_argument_group("Performance")
     g.add_argument("-t", "--threads", metavar="N", dest="threads", type=int, default=10, help="Concurrent threads  (default: 10  — keep low if proxying through Burp)")
@@ -484,6 +497,7 @@ def _print_root_help(no_color: bool = False) -> None:
     tqdm.write(f"{cyn_b}  USAGE{rst}")
     tqdm.write(f"    PathPlunderer.py {yel}-m <mode>{rst} [options]")
     tqdm.write(f"    PathPlunderer.py {yel}-m <mode> --help{rst}  Show mode-specific options")
+    tqdm.write(f"    PathPlunderer.py {yel}--wordlists{rst}        Browse all bundled wordlists")
     tqdm.write(f"    PathPlunderer.py {yel}--version{rst}          Show version (v{VERSION})")
     tqdm.write(f"    PathPlunderer.py {yel}--update{rst}           Safely update modular installation\n")
     tqdm.write(f"{cyn_b}  MODES{rst}")
@@ -532,6 +546,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     if "--update" in raw_args:
         ok = _do_self_update()
         sys.exit(0 if ok else 1)
+
+    if ("--wordlists" in raw_args or "--list-wordlists" in raw_args) and "-h" not in raw_args and "--help" not in raw_args:
+        print_bundled_wordlists(no_color="--nc" in raw_args or "--no-color" in raw_args)
+        sys.exit(0)
 
     mode: Optional[str] = None
     rest_args: List[str] = []
@@ -585,6 +603,30 @@ def main(argv: Optional[List[str]] = None) -> None:
             if for_wordlist and (not getattr(args_obj, "wordfile", None) or args_obj.wordfile == "-"):
                 args_obj.wordfile = uf
 
+    def _pick_wordlist_if_requested(
+        mode_name: str,
+        current_val: Optional[str],
+        *,
+        label: str = "wordlist",
+        allow_if_missing_tty: bool = False,
+        allow_empty_default: bool = True,
+    ) -> Optional[str]:
+        want_choose = bool(getattr(args, "choose_wordlist", False)) or (current_val == "?")
+        if not want_choose and current_val is None and allow_if_missing_tty and sys.stdin.isatty():
+            want_choose = True
+        if want_choose:
+            picked = choose_wordlist_interactive(
+                mode_name,
+                label=label,
+                allow_empty_default=allow_empty_default,
+                no_color=getattr(args, "no_color", False),
+            )
+            if picked is None:
+                print(Fore.YELLOW + "  [!] Wordlist selection cancelled." + Style.RESET_ALL)
+                sys.exit(0)
+            return picked
+        return current_val
+
     try:
         if mode == "dir":
             if getattr(args, "full_recurse", False) and getattr(args, "no_recurse", False):
@@ -637,6 +679,16 @@ def main(argv: Optional[List[str]] = None) -> None:
                     args.wordfile = os.devnull
             elif not args.url:
                 mode_parser.error("-u/--url is required")
+
+            if not (args.bypass_only or args.wayback_only):
+                args.wordfile = _pick_wordlist_if_requested(
+                    "dir",
+                    args.wordfile,
+                    allow_if_missing_tty=False,
+                    allow_empty_default=True,
+                )
+            elif args.wordfile is None:
+                args.wordfile = os.devnull
 
             if args.wordfile and args.wordfile != "-":
                 args.wordfile = normalize_cli_path(args.wordfile)
@@ -736,6 +788,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not args.domain:
                 mode_parser.error("--domain is required")
             wordfile = args.wordfile or args.url_file
+            wordfile = _pick_wordlist_if_requested(
+                "subdomain",
+                wordfile,
+                allow_if_missing_tty=True,
+                allow_empty_default=True,
+            )
             if not wordfile:
                 mode_parser.error("-w/--wordlist is required")
             if not HAS_DNSPY and (args.resolver or args.check_cname):
@@ -766,6 +824,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not args.url:
                 mode_parser.error("-u/--url is required")
             wordfile = args.wordfile or getattr(args, "wordfile_alt", None) or args.url_file
+            wordfile = _pick_wordlist_if_requested(
+                "vhost",
+                wordfile,
+                allow_if_missing_tty=True,
+                allow_empty_default=True,
+            )
             if not wordfile:
                 mode_parser.error("-w/--wordlist is required")
             VhostScanner(
@@ -810,6 +874,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not args.url:
                 mode_parser.error("-u/--url is required")
             wordfile = args.wordfile or args.url_file
+            wordfile = _pick_wordlist_if_requested(
+                "fuzz",
+                wordfile,
+                allow_if_missing_tty=True,
+                allow_empty_default=True,
+            )
             if not wordfile:
                 mode_parser.error("-w/--wordlist is required")
             body_val = (args.data_urlencoded or args.data_json or args.body or "") or None
@@ -857,6 +927,14 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif mode == "cloud":
             if not args.keywords and not args.keyfile:
                 mode_parser.error("At least one keyword required: -k KEYWORD  or  -kf FILE")
+            if getattr(args, "choose_wordlist", False) or args.mutations == "?":
+                args.mutations = _pick_wordlist_if_requested(
+                    "cloud",
+                    args.mutations or "?",
+                    label="mutations file",
+                    allow_if_missing_tty=False,
+                    allow_empty_default=True,
+                )
             CloudScanner(
                 keywords=args.keywords,
                 keyfile=args.keyfile,
@@ -886,6 +964,13 @@ def main(argv: Optional[List[str]] = None) -> None:
                 mode_parser.error("-u/--url is required")
             if not args.userfile:
                 mode_parser.error("-U/--username is required")
+            args.passfile = _pick_wordlist_if_requested(
+                "xmlrpc",
+                args.passfile,
+                label="password list",
+                allow_if_missing_tty=True,
+                allow_empty_default=False,
+            )
             if not args.passfile:
                 mode_parser.error("-P/--password is required")
             proxy = args.proxy_url

@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from setuptools import find_packages, setup
+from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).resolve().parent
+
+
+class BuildPyWithWordlists(build_py):
+    """Copy bundled Wordlists/ inside pathplunderer/ during build so installed runs work from any directory."""
+
+    def run(self) -> None:
+        super().run()
+        src_wl = ROOT / "Wordlists"
+        if src_wl.is_dir():
+            dst_wl = Path(self.build_lib) / "pathplunderer" / "Wordlists"
+            dst_wl.mkdir(parents=True, exist_ok=True)
+            for item in src_wl.iterdir():
+                if item.is_file():
+                    shutil.copy2(item, dst_wl / item.name)
 README = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace") if (ROOT / "README.md").is_file() else ""
 
 # Read VERSION cleanly without importing runtime dependencies
@@ -47,8 +63,12 @@ setup(
     license="Apache-2.0",
     packages=find_packages(include=["pathplunderer", "pathplunderer.*"]),
     include_package_data=True,
+    cmdclass={"build_py": BuildPyWithWordlists},
     data_files=[("share/pathplunderer/Wordlists", wordlist_files)] if wordlist_files else [],
     install_requires=requirements,
+    extras_require={
+        "tui": ["prompt_toolkit>=3.0"],
+    },
     python_requires=">=3.8",
     entry_points={
         "console_scripts": [
