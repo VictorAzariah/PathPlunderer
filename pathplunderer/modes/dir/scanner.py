@@ -62,6 +62,7 @@ from ...output import (
     write_csv_results,
     write_jsonl_results,
 )
+from ...version import VERSION
 from .crawler import CrawlTask, RecursiveCrawler
 from .directory_listing import (
     DirectoryListing,
@@ -92,7 +93,7 @@ except ImportError:
     requests = None  # type: ignore[assignment]
 
     def default_user_agent() -> str:  # type: ignore[misc]
-        return "PathPlunderer/4.3"
+        return f"PathPlunderer/{VERSION}"
 
 
 class PathPlunderer:
@@ -1092,7 +1093,7 @@ class PathPlunderer:
 
     def _save_checkpoint(self, path: str) -> None:
         payload = {
-            "version": "4.3",
+            "version": VERSION,
             "url": self.url,
             "registry": self.registry.export_state(),
             "recursion": self.recursion_manager.export_state(),
@@ -1754,7 +1755,7 @@ class PathPlunderer:
                     "url": self.url,
                     "elapsed": elapsed,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "version": "4.3",
+                    "version": VERSION,
                 },
                 "results": [r.to_dict() for r in self.results],
                 "secrets": self.all_secrets,

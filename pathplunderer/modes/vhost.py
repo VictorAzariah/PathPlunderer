@@ -24,6 +24,7 @@ from ..core.validators import (
     validate_url_or_host,
 )
 from ..output import Fore, Style, colorize_status, pretty_banner, tqdm
+from ..version import VERSION
 
 try:
     import requests
@@ -32,7 +33,7 @@ except ImportError:
     requests = None  # type: ignore[assignment]
 
     def default_user_agent() -> str:  # type: ignore[misc]
-        return "PathPlunderer/4.3"
+        return f"PathPlunderer/{VERSION}"
 
 
 class VhostScanner:

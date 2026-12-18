@@ -19,7 +19,7 @@
 `dir` · `subdomain` · `vhost` · `fuzz` · `cloud` · `xmlrpc`
 
 [![Python](https://img.shields.io/badge/python-3.8%2B-00BFFF?style=plastic&logo=python&logoColor=white)](https://python.org)
-[![Version](https://img.shields.io/badge/version-4.3-FF1493?style=plastic&logo=github&logoColor=white)](https://github.com/VictorAzariah/PathPlunderer/releases)
+[![Version](https://img.shields.io/badge/version-4.3.1-FF1493?style=plastic&logo=github&logoColor=white)](https://github.com/VictorAzariah/PathPlunderer/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-00C853?style=plastic&logo=linux&logoColor=white)]()
 
 *Inspired by [gobuster](https://github.com/OJ/gobuster) · [feroxbuster](https://github.com/epi052/feroxbuster) · [cloud_enum](https://github.com/initstring/cloud_enum) · [lazys3](https://github.com/nahamsec/lazys3) · [SecLists](https://github.com/danielmiessler/SecLists)*
@@ -52,7 +52,7 @@ python PathPlunderer.py -m dir -u https://target.com -x php --probe --secrets --
 
 Most directory brute-forcers force an awkward trade-off: tools like **Gobuster** stay completely flat (`dir` only, no recursion or crawling), **Dirsearch** or **Feroxbuster** require chaining separate tools for parameter mining, 403 bypassing, secrets extraction, Wayback URLs, subdomains, vhosts, and cloud buckets — and pressing `Ctrl+C` aborts everything or wastes thousands of requests spidering static `/images/` folders and open `Index of /` listings.
 
-**PathPlunderer v4.3** fixes these pain points directly in the scanner engine:
+**PathPlunderer v4.3.1** fixes these pain points directly in the scanner engine:
 
 ### 1. Intelligence Over Blind Brute-Force
 - **Smart Static-Asset Skip Recursion (ON by default)**: Automatically recurses into high-value paths (`/admin/`, `/api/`, `/v1/`, `/uploads/`, `/config/`, `/backup/`) while skipping static noise (`/images/`, `/css/`, `/fonts/`, `/static/`, `/vendor/`, `/locale/`), eliminating wasted traffic unless `--recurse` is explicitly requested.
@@ -83,7 +83,7 @@ Instead of piping output between five unrelated scripts, PathPlunderer executes 
 
 ### Side-by-Side Comparison
 
-| Capability | PathPlunderer v4.3 | Gobuster | Dirsearch | ffuf | Feroxbuster |
+| Capability | PathPlunderer v4.3.1 | Gobuster | Dirsearch | ffuf | Feroxbuster |
 |---|---|---|---|---|---|
 | Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
 | **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
@@ -411,7 +411,7 @@ pathplunderer -m xmlrpc -u https://target.com -U users.txt -P passwords.txt --bu
 
 ---
 
-## 📦 Modular Architecture (v4.3)
+## 📦 Modular Architecture (v4.3.1)
 
 ```text
 PathPlunderer/
@@ -421,7 +421,7 @@ PathPlunderer/
 ├── MANIFEST.in                 # Source/wheel package data manifest
 ├── pathplunderer/
 │   ├── __main__.py             # `python -m pathplunderer` entrypoint
-│   ├── version.py              # Version metadata (v4.3) & dual-mode self-update (with Linux --break-system-packages)
+│   ├── version.py              # Version metadata (v4.3.1) & dual-mode self-update (with Linux --break-system-packages)
 │   ├── cli.py                  # Per-mode CLI parsers, ANSI-aligned help screens & dispatcher
 │   ├── config.py               # Wordlist, pattern & cross-install Wordlists/ resolution
 │   ├── wordlist_picker.py      # Bundled wordlist browser & loxs-inspired CLI selector
@@ -488,6 +488,6 @@ For **authorized security testing only**. Ensure you have explicit written permi
 ---
 
 <div align="center">
-<i>PathPlunderer v4.3 · by Victor Azariah</i><br/>
+<i>PathPlunderer v4.3.1 · by Victor Azariah</i><br/>
 <i>Inspired by gobuster · feroxbuster · cloud_enum · lazys3 · SecLists</i>
 </div>

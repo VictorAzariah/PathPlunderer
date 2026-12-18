@@ -19,6 +19,7 @@ from ..constants import (
 )
 from ..exceptions import DependencyError
 from ..output import Fore, tqdm
+from ..version import VERSION
 from .rate_limiter import AdaptiveRequestController, RateLimiter
 
 try:
@@ -32,7 +33,7 @@ except ImportError:
     HTTPBasicAuth = None  # type: ignore[assignment]
 
     def default_user_agent() -> str:  # type: ignore[misc]
-        return "PathPlunderer/4.3"
+        return f"PathPlunderer/{VERSION}"
 
     HAS_REQUESTS = False
 

@@ -20,6 +20,7 @@ from ..core.http_client import create_session, require_requests
 from ..core.validators import is_ip_address, validate_non_negative_int, validate_positive_int, validate_resolver
 from ..exceptions import ConfigError
 from ..output import Fore, Style, pretty_banner, tqdm
+from ..version import VERSION
 
 try:
     import dns.resolver
@@ -33,7 +34,7 @@ try:
     from requests.utils import default_user_agent
 except ImportError:
     def default_user_agent() -> str:  # type: ignore[misc]
-        return "PathPlunderer/4.3"
+        return f"PathPlunderer/{VERSION}"
 
 
 class CloudScanner:

@@ -2,6 +2,18 @@
 
 All notable changes to PathPlunderer are documented in this file.
 
+## [4.3.1] - 2026-12-18
+
+### Enhancements & Packaging
+- **Version Bump (`4.3.1`)**: Bumped release version to `4.3.1` across metadata, CLI, banners, exports, and packaging so `v4.3` installations upgrade cleanly via `--update`, and unified runtime version strings to import `VERSION` dynamically.
+- **Cross-Platform Bundled `Wordlists/` Packaging (`setup.py` + `config.py`)**: Added `BuildPyWithWordlists` so all 73 `Wordlists/` files install directly inside `pathplunderer/Wordlists/` in `site-packages`, added `sysconfig` / `/usr/local/share` / `site.getuserbase()` lookup + bare filename resolution (`-w common.txt`, `-w big.txt`, `-w small.txt`) from any directory on Linux, Windows, and macOS, and fixed non-TTY omitted `-w` fallback in `dir` mode.
+- **`loxs`-Inspired CLI Wordlist Chooser & `Tab` Suggestions (`wordlist_picker.py`)**: Added `prompt_toolkit>=3.0` dependency (`requirements.txt` & `setup.py`) and `create_wordlist_completer` so pressing `Tab` on `-w ?`, `--cw`/`--choose-wordlist`, `[p]`, or omitted `-w` interactively suggests all 73 bundled wordlists (recommended first, with word counts) + local filesystem paths; added `--wordlists` / `--list-wordlists` browser with `BrokenPipeError` guard.
+- **Linux PEP 668 `--update` Support (`version.py`)**: `_update_pip_installation()` now automatically passes `--break-system-packages` on Linux (with older-`pip` and `--user` permission fallbacks).
+- **Interactive `Ctrl+C` Scan Control (`interrupt.py`)**: Added clean pause/prompt flow (`[s]kip current dir/phase`, `[q]uit completely`, `[c]ontinue`, plus double-`Ctrl+C` instant abort) and preserved prefetched `301`/`302` redirect directory responses & unrequested child links across skipped ancestor crawls.
+
+### Testing
+- Expanded automated test suite to 72 offline `pytest` tests (`tests/test_interrupt_control.py`, `tests/test_wordlist_picker_and_install.py`, and updated `--update`/version checks).
+
 ## [4.3] - 2026-12-09
 
 ### Architecture & Packaging

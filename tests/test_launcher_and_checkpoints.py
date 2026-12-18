@@ -25,18 +25,18 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_launcher_version_and_all_help_screens():
     r_ver = _run_cli("--version")
     assert r_ver.returncode == 0
-    assert "PathPlunderer v4.3" in r_ver.stdout
+    assert "PathPlunderer v4.3.1" in r_ver.stdout
 
     r_root = _run_cli("--help")
     assert r_root.returncode == 0
-    assert "v4.3" in r_root.stdout
+    assert "v4.3.1" in r_root.stdout
     assert "--crawl-path" in r_root.stdout
     assert "--probe-path" in r_root.stdout
 
     for mode in ("dir", "subdomain", "vhost", "fuzz", "cloud", "xmlrpc"):
         r_mode = _run_cli("-m", mode, "--help")
         assert r_mode.returncode == 0
-        assert "v4.3" in r_mode.stdout
+        assert "v4.3.1" in r_mode.stdout
 
 
 def test_all_mode_help_menus_have_uniform_column_alignment():
@@ -74,7 +74,7 @@ def test_all_mode_help_menus_have_uniform_column_alignment():
 def test_launcher_backward_compatible_imports():
     import PathPlunderer as legacy_mod
 
-    assert legacy_mod.VERSION == "4.3"
+    assert legacy_mod.VERSION == "4.3.1"
     assert hasattr(legacy_mod, "PathPlunderer")
     assert hasattr(legacy_mod, "SubdomainScanner")
     assert hasattr(legacy_mod, "VhostScanner")

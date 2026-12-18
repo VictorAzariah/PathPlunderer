@@ -144,7 +144,7 @@ def colorize_status(code: int, no_color: bool = False) -> str:
 
 
 def pretty_banner(no_color: bool = False) -> str:
-    """Render the PathPlunderer ASCII banner with version v4.3."""
+    """Render the PathPlunderer ASCII banner with current version."""
     tw = shutil.get_terminal_size((100, 24)).columns
     art = [
         r"    ____        __  __    ____  __               __                     ",

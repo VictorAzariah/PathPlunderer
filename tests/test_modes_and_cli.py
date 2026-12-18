@@ -218,7 +218,7 @@ def test_help_and_version_output(capsys):
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "PathPlunderer v4.3" in capsys.readouterr().out
+    assert "PathPlunderer v4.3.1" in capsys.readouterr().out
 
     with pytest.raises(SystemExit):
         cli_main(["--help"])
@@ -238,7 +238,7 @@ def test_help_and_version_output(capsys):
             cli_main(["-m", mode, "--help"])
         assert m_exc.value.code == 0
         m_out = capsys.readouterr().out
-        assert "4.3" in m_out
+        assert "4.3.1" in m_out
         if mode == "dir":
             assert "--crawl-path" in m_out
             assert "--probe-path" in m_out

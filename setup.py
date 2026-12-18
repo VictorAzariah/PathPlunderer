@@ -25,7 +25,7 @@ class BuildPyWithWordlists(build_py):
 README = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace") if (ROOT / "README.md").is_file() else ""
 
 # Read VERSION cleanly without importing runtime dependencies
-VERSION = "4.3"
+VERSION = "4.3.1"
 ver_file = ROOT / "pathplunderer" / "version.py"
 if ver_file.is_file():
     for line in ver_file.read_text(encoding="utf-8", errors="replace").splitlines():

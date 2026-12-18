@@ -134,8 +134,8 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
     pkg_dir.mkdir(parents=True)
     launcher = install_dir / "PathPlunderer.py"
     launcher.write_text("LAUNCHER_ORIGINAL\n", encoding="utf-8")
-    (pkg_dir / "__init__.py").write_text("VERSION = '4.3'\n", encoding="utf-8")
-    (pkg_dir / "version.py").write_text('VERSION = "4.3"\n', encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("VERSION = '4.3.1'\n", encoding="utf-8")
+    (pkg_dir / "version.py").write_text('VERSION = "4.3.1"\n', encoding="utf-8")
 
     # 1. Legacy single-file payload must be refused without touching disk files
     class _FakeResp:
@@ -192,7 +192,7 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
     def fake_urlopen_uptodate(url, timeout=15):
         nonlocal archive_called
         if "version.py" in url:
-            return _FakeResp(200, b'VERSION = "4.3"\n')
+            return _FakeResp(200, b'VERSION = "4.3.1"\n')
         archive_called = True
         return _FakeResp(200, b"")
 

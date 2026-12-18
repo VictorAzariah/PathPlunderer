@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "PathPlunderer"
-VERSION = "4.3"
+VERSION = "4.3.1"
 AUTHOR = "VICTOR AZARIAH"
 REPO_URL = "https://github.com/VictorAzariah/PathPlunderer"
 

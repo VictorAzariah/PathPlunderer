@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PathPlunderer v4.3 — Backwards-compatible CLI launcher and package facade.
+"""PathPlunderer v4.3.1 — Backwards-compatible CLI launcher and package facade.
 
 Web Directory & File Brute Forcer + Recursive Crawler + Probe + 403 Bypass +
 Secret Extractor + Param Miner + Wayback + Subdomain / VHost / Fuzz / Cloud / Xmlrpc
