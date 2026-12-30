@@ -104,15 +104,23 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 
 | Capability | PathPlunderer v4.4.0 | Gobuster | Dirsearch | ffuf | Feroxbuster |
 |---|---|---|---|---|---|
+| **Headless Browser Sources Discovery** (Chromium/Edge CDP & Playwright) | ✅ Default ON (`--no-browser`) | ❌ | ❌ | ❌ | ❌ |
+| **Dynamic JS Chunk, Frame & Worker** Capture (`Debugger.scriptParsed`) | ✅ Settling window + CDP | ❌ | ❌ | ❌ | ❌ |
+| **Source-Map Discovery & TS/TSX Recovery** (`sourcesContent` + fallback) | ✅ Default ON (`--no-sourcemaps`) | ❌ | ❌ | ❌ | ❌ |
+| **Auto `robots.txt` & Multi-Format `*sitemap*`** (`.gz`, index, multi-base) | ✅ Default ON + depth cap | ❌ | ⚠️ Basic | ❌ | ⚠️ Opt-in (`-e`) |
+| Live Queue Recursive **HTML/JS/TS/CSS/Import Crawler** | ✅ Built-in | ❌ | ❌ | ❌ | ✅ Link extraction |
+| **All-Directory Curated Sensitive-File Probe** (categorized `KNOWN_PATHS`) | ✅ Default ON (`--no-probe`) | ❌ | ❌ | ❌ | ❌ |
+| **Enhanced Passive Secrets** (API/Firebase/AES Key+IV/Base64/Low-FP) | ✅ Default ON (`--no-secrets`) | ❌ | ❌ | ❌ | ❌ |
+| **Location-Aware Secret Dedup** + **Redacted Logs** + Summary Counters | ✅ `(file, line, value)` | N/A | N/A | N/A | N/A |
+| **Default Status Codes** (`200-399,401,403,500-599`) Across All Phases | ✅ Dirbust + Crawl + Probe | ⚠️ Manual flags | ⚠️ Configurable | ⚠️ Match/Filter | ⚠️ Configurable |
+| **Multi-Probe Soft-404 / Wildcard** + `429`/`503` `Retry-After` Backoff | ✅ Built-in | ⚠️ Basic length | ✅ Built-in | ⚠️ Auto-calibrate | ✅ Auto-calibrate |
 | Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
-| **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** (`-w ?` / `--cw`) | ✅ Auto-resolved anywhere | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
+| **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** + **`--cw quick`** | ✅ RAFT-medium preset | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
 | **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
 | **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
-| Live Queue Recursive **HTML/JS/TS/CSS/SourceMap/Robots/Sitemap Crawler** | ✅ Built-in + Default-ON Headless CDP | ❌ | ❌ | ❌ | ✅ Link extraction |
 | Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
-| Built-in **403 Bypass** + **Param Miner** + **Secrets** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| Built-in **Wayback CDX** + **WP Theme/Plugin Detect** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
+| Built-in **403 Bypass** + **Param Miner** + **Wayback CDX** + **WP Detect** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | Checkpoints (`--save-state`/`--resume`) + `JSON/JSONL/CSV` | ✅ | ⚠️ Text/JSON | ✅ | ✅ | ✅ State/JSON |
 | Subdomain + VHost + Fuzz + Multi-Cloud + XML-RPC Modes | ✅ All 6 built-in | ⚠️ Subdomain/VHost/S3 | ❌ Dir only | ⚠️ Generic fuzzer | ❌ Dir only |
 
@@ -486,7 +494,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 72 offline pytest tests using local HTTP fixtures & mocks
+├── tests/                      # 100 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md
