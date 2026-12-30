@@ -122,7 +122,8 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 | Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
 | Built-in **403 Bypass** + **Param Miner** + **Wayback CDX** + **WP Detect** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| Checkpoints (`--save-state`/`--resume`) + `JSON/JSONL/CSV` | ✅ | ⚠️ Text/JSON | ✅ | ✅ | ✅ State/JSON |
+| **Global Cross-Phase Output Deduplication** (no duplicate files/URLs) | ✅ Single canonical output across all phases | N/A | ⚠️ Partial | ⚠️ Per-run | ✅ Per-run |
+| Checkpoints (`--save-state`/`--resume`) + `JSON/JSONL/CSV` | ✅ Dedup-safe resume | ⚠️ Text/JSON | ✅ | ✅ | ✅ State/JSON |
 | Subdomain + VHost + Fuzz + Multi-Cloud + XML-RPC Modes | ✅ All 6 built-in | ⚠️ Subdomain/VHost/S3 | ❌ Dir only | ⚠️ Generic fuzzer | ❌ Dir only |
 
 ---
@@ -274,7 +275,32 @@ Fixed-width columns displaying HTTP status, method, line/word/byte counts, URL, 
   200  GET     65l     877w    5266c  https://target.com/login.php
   301  GET      2l      28w     169c  https://target.com/admin  → https://target.com/admin/
   200  GET     18l     120w    1842c  https://target.com/api/v1/users  [CRAWL | ct:application/json | src:https://target.com/app.js | depth:1]
-  403  GET      0l       0w       0c  https://target.com/internal/config.json  [PROBE | /internal]
+  200  GET     14l      95w    1024c  https://target.com/robots-page  [CRAWL | ROBOTS | via:robots:base | src:https://target.com/robots.txt | depth:1]
+  200  CDP     42l     310w    4820c  https://target.com/assets/chunk.mjs  [BROWSER | DEBUGGER | Script | via:browser_debugger]
+  200  GET      4l      12w     198c  https://target.com/api/v2/orders  [CRAWL | BROWSER-API | via:browser_endpoint | src:https://target.com/assets/chunk.mjs | depth:1]
+  403  GET      0l       0w       0c  https://target.com/internal/config.json  [PROBE | dir:/internal/ | file:config.json]
+```
+
+When headless browser discovery and secrets detection run, PathPlunderer also prints dynamic summary counters (derived from actual findings, with redacted secret previews):
+
+```text
+  [Browser Discovery]
+  Browser Engine          : Chromium CDP (Headless — ...) (completed)
+  Resources Discovered    : ...
+  Resources Retrieved     : ...
+  JavaScript Sources      : ...
+  Source Maps Found       : ...
+  Source Maps Parsed      : ...
+  Original Sources Found  : ...
+  Endpoints Extracted     : ...
+  Resources Analyzed      : ...
+
+  [Secrets Detection]
+  API Keys                : ...
+  Potential Passwords     : ...
+  AES Key/IV Findings     : ...
+  Firebase Configurations : ...
+  Base64 Findings         : ...
 ```
 
 #### Scan Phases
@@ -302,10 +328,11 @@ pathplunderer -m dir -u https://target.com
 # Quick RAFT-medium preset (excludes small.txt, deduplicates entries)
 pathplunderer -m dir -u https://target.com --cw quick
 
-# Tune headless browser settling wait, timeout, and resource limit for heavy SPAs
-pathplunderer -m dir -u https://target.com --browser-settle 3.0 --browser-timeout 30 --max-browser-resources 300
+# Tune headless browser settling wait, timeout, resource limit, and sitemap-index depth
+pathplunderer -m dir -u https://target.com --browser-settle 3.0 --browser-timeout 30 --max-browser-resources 300 --max-sitemap-depth 5
 
 # Disable default-ON browser discovery, probe, secrets, or source-map inspection
+# (legacy --browser-assets alias is still accepted; last flag wins with --no-browser)
 pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-sourcemaps
 
 # Custom status-code filter (overrides default 200-399,401,403,500-599 across dirbust, crawl & probe)
@@ -377,7 +404,7 @@ pathplunderer -m dir -u https://target.com --wayback-only --wayback-all -o wayba
 # Gentle scanning against strict WAFs + Burp Suite proxying & hit replay
 pathplunderer -m dir -u https://target.com --rate-limit 25 --delay 0.1 --auto-throttle --burp --replay-proxy http://127.0.0.1:8080
 
-# Export JSON, JSONL, CSV + save/resume scan state
+# Export JSON (requires -o; includes secrets_summary + browser_discovery), JSONL, CSV + dedup-safe save/resume state
 pathplunderer -m dir -u https://target.com -o scan.txt --json --jsonl endpoints.jsonl --csv endpoints.csv --save-state state.json
 pathplunderer -m dir -u https://target.com --resume state.json --save-state state.json
 ```
@@ -495,7 +522,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 100 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 107 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md
@@ -513,7 +540,8 @@ All 73 wordlists live in `Wordlists/` and are bundled when installed via `setup.
 | `Wordlists/common.txt` | Fast default scan (auto-loaded) |
 | `Wordlists/small.txt` / `Wordlists/big.txt` | Quick or wide dir brute-force |
 | `Wordlists/directory-list-2.3-small.txt` / `medium.txt` / `big.txt` | Classic DirBuster directory enumeration |
-| `Wordlists/raft-large-words.txt` / `raft-medium-directories.txt` | High-yield RAFT directory & file discovery |
+| `Wordlists/raft-medium-directories.txt` / `files.txt` / `words.txt` | `--cw quick` deduplicated preset (`small.txt` excluded) |
+| `Wordlists/raft-large-words.txt` / `raft-large-directories.txt` | Wide RAFT directory & file discovery |
 | `Wordlists/subdomains-top1million-5000.txt` / `20000.txt` / `110000.txt` | Subdomain brute-forcing |
 | `Wordlists/vhosts.txt` | Virtual host discovery |
 | `Wordlists/api-endpoints.txt` / `swagger.txt` / `graphql.txt` | API, OpenAPI & GraphQL fuzzing |
