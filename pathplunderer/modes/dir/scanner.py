@@ -2175,6 +2175,7 @@ class PathPlunderer:
             cyn_h = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
             tqdm.write(f"{cyn_h}\n  [Secrets Detection]{rst_all}")
             tqdm.write(f"  API Keys                : {sec_counts['api_keys']}")
+            tqdm.write(f"  Hardcoded Usernames     : {sec_counts['usernames']}")
             tqdm.write(f"  Potential Passwords     : {sec_counts['passwords']}")
             tqdm.write(f"  AES Key/IV Findings     : {sec_counts['aes_findings']}")
             tqdm.write(f"  Firebase Configurations : {sec_counts['firebase_configs']}")

@@ -128,6 +128,38 @@ def test_password_false_positive_reduction_and_email_filtering():
     assert "logo@2x.png" not in email_hits
 
 
+def test_username_detection_with_false_positive_reduction():
+    sample = (
+        'db_username = "svc_billing"\n'
+        'spring.datasource.username=pg_admin\n'
+        'const auth = { username: "ops_deploy", password: "DeployDummy!2026#Key" };\n'
+        'smtp_username = "alerts@corp-internal.io"\n'
+        'const form = { username: "Enter your username" };\n'
+        'const placeholder = { username: "placeholder" };\n'
+        'const uiField = { username: "john.doe" };\n'
+        'const codeRef = { username: currentUser };\n'
+        'const envRef = { db_user: process.env.DB_USER };\n'
+        'const i18nKey = { username: "auth.login.username" };\n'
+        'const generic = { username: "randomlabel" };\n'
+        'const htmlAttr = \'<input name="username" type="text">\';\n'
+    )
+    findings = extract_secrets("https://local.test/config.js", sample, source_file="config.js")
+    user_hits = [f for f in findings if f["type"] == "Hardcoded Username"]
+    vals = {f["value"] for f in user_hits}
+
+    assert "db_username=svc_billing" in vals
+    assert "spring.datasource.username=pg_admin" in vals
+    assert "username=ops_deploy" in vals
+    assert "smtp_username=alerts@corp-internal.io" in vals
+    assert all(f["classification"] == "identity" for f in user_hits)
+    assert any(f["value"] == "username=ops_deploy" and f["confidence"] in ("high", "medium") for f in user_hits)
+
+    # All false positives must be suppressed
+    joined = "\n".join(vals)
+    for bad in ("Enter your username", "placeholder", "john.doe", "currentUser", "process.env", "auth.login.username", "randomlabel", "text"):
+        assert bad not in joined
+
+
 def test_hardcoded_aes_key_and_iv_detection_and_no_plain_string_fps():
     obfuscated_js = (
         'let s = n().enc.Utf8.parse("12345678901234567890123456789012"),\n'

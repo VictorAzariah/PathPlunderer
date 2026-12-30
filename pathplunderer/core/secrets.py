@@ -38,6 +38,7 @@ _SPECIFICITY_BONUS: Dict[str, int] = {
     "Hardcoded AES Key": 40,
     "Hardcoded AES IV": 40,
     "Hardcoded Password": 20,
+    "Hardcoded Username": 16,
     "Encryption Key": 25,
     "Encryption Secret": 25,
     "Application Secret": 20,
@@ -147,6 +148,77 @@ _PASSWORD_KV_RE = re.compile(
     r')["\']?\s*(?P<op>[:=])\s*'
     r'(?:["\'](?P<qval>[^"\'\r\n]{4,128})["\']|(?P<uval>[^\s"\'<>{}\[\],;)]{6,128}))',
     re.MULTILINE,
+)
+
+_STRONG_USERNAME_KEYS: frozenset[str] = frozenset({
+    "db_user", "db_username", "database_user", "database_username",
+    "mysql_user", "mysql_username", "postgres_user", "postgres_username",
+    "postgresql_user", "pg_user", "pguser", "mongo_user", "mongodb_user",
+    "redis_user", "smtp_user", "smtp_username", "mail_user", "mail_username",
+    "email_user", "ftp_user", "ftp_username", "ssh_user", "ssh_username",
+    "ldap_user", "ldap_username", "bind_dn", "admin_user", "admin_username",
+    "root_user", "root_username", "service_user", "service_account_user",
+    "api_user", "api_username", "auth_user", "auth_username",
+    "basic_auth_user", "login_user", "login_username", "client_user",
+    "keystore_user", "jdbc_username", "datasource_username",
+    "spring_datasource_username",
+})
+
+_USERNAME_PLACEHOLDER_EXACT: frozenset[str] = frozenset({
+    "username", "user_name", "user-name", "user", "users", "usr", "uname",
+    "login", "account", "profile", "member", "author", "owner", "viewer",
+    "editor", "name", "firstname", "lastname", "fullname", "displayname",
+    "text", "string", "email", "number", "hidden", "input", "field", "label",
+    "value", "required", "optional", "invalid", "incorrect", "missing",
+    "unknown", "default", "example", "sample", "dummy", "placeholder",
+    "test", "testing", "demo", "guest", "anonymous", "none", "null", "nil",
+    "undefined", "true", "false", "nan", "todo", "fixme", "changeme",
+    "change_me", "your_username", "your-username", "your_user", "youremail",
+    "john", "jane", "johndoe", "john.doe", "janedoe", "alice", "bob",
+    "foo", "bar", "baz", "user123", "username123", "empty", "blank",
+    "current", "active", "system", "public", "private", "local", "global",
+    "error", "success", "ok", "id", "key", "title", "info", "data", "item",
+    "list", "all", "any", "new", "old", "password", "passwd", "pwd", "secret",
+    "form-control", "text-muted", "n/a", "na", "tbd", "redacted", "masked",
+})
+
+_USERNAME_PLACEHOLDER_SUBSTRINGS: Tuple[str, ...] = (
+    "your_user", "your-user", "your_name", "your-name", "enter ",
+    "please ", "invalid ", "incorrect ", "must be ", "required",
+    "placeholder", "example_", "example-", "sample_", "sample-",
+    "dummy_", "dummy-", "todo_", "todo-", "fixme", "change_me",
+    "change-me", "changeme", "xxxx", "****",
+    "process.env", "os.environ", "os.getenv", "getenv(",
+    "env[", "env.", "localstorage", "sessionstorage", "document.", "window.",
+    "this.", "props.", "state.", "config.", "settings.", "options.", "params.",
+    "form.", "formdata", "req.body", "req.query", "args.", "request.",
+    "{{", "}}", "${", "<%", "%>", "%(", "redacted", "masked",
+)
+
+_USERNAME_KV_RE = re.compile(
+    r'(?i)(?:^|[\s,{;(\[])["\']?(?P<key>'
+    r'spring[._]datasource[._]username|jdbc[_\-]?username|datasource[_\-]?username|'
+    r'db[_\-]?username|db[_\-]?user|database[_\-]?username|database[_\-]?user|'
+    r'mysql[_\-]?username|mysql[_\-]?user|postgres(?:ql)?[_\-]?username|postgres(?:ql)?[_\-]?user|'
+    r'pg[_\-]?user|pguser|mongo(?:db)?[_\-]?username|mongo(?:db)?[_\-]?user|redis[_\-]?user|'
+    r'smtp[_\-]?username|smtp[_\-]?user|mail[_\-]?username|mail[_\-]?user|email[_\-]?user|'
+    r'ftp[_\-]?username|ftp[_\-]?user|ssh[_\-]?username|ssh[_\-]?user|'
+    r'ldap[_\-]?username|ldap[_\-]?user|bind[_\-]?dn|'
+    r'admin[_\-]?username|admin[_\-]?user|root[_\-]?username|root[_\-]?user|'
+    r'service[_\-]?account[_\-]?user|service[_\-]?user|'
+    r'api[_\-]?username|api[_\-]?user|auth[_\-]?username|auth[_\-]?user|'
+    r'basic[_\-]?auth[_\-]?user|login[_\-]?username|login[_\-]?user|'
+    r'client[_\-]?user|keystore[_\-]?user|'
+    r'username|user_name|user-name|uname|usr'
+    r')["\']?\s*(?P<op>[:=])\s*'
+    r'(?:["\'](?P<qval>[^"\'\r\n]{2,64})["\']|(?P<uval>[^\s"\'<>{}\[\],;)]{2,64}))',
+    re.MULTILINE,
+)
+
+_CRED_NEARBY_RE = re.compile(
+    r'(?i)(?:\b(?:password|passwd|pwd|client_secret|api_secret|db_pass(?:word)?|secret|token|apikey|api_key|passphrase|private_key)\b\s*[:=]'
+    r'|\b(?:jdbc|mysql|postgres(?:ql)?|mongodb|redis|smtp|ldap|s?ftp)(?:://|_|\b)'
+    r'|\b(?:host|hostname|server|port)\b\s*[:=])'
 )
 
 # CryptoJS & multi-language hardcoded AES key / IV detection
@@ -292,6 +364,8 @@ def redact_secret(value: str, classification: str = "") -> str:
         return ""
     if classification in ("public_config", "infrastructure"):
         return raw[:140]
+    if classification == "identity":
+        return raw[:120]
     if classification == "pii" and "@" in raw:
         return raw[:120]
     if len(raw) <= 8:
@@ -389,6 +463,85 @@ def _assess_password_confidence(key_name: str, val: str, is_quoted: bool) -> Opt
     if len(cleaned) >= 12 and ent >= 2.8:
         return "low"
     return None
+
+
+def _assess_username_confidence(
+    key_name: str,
+    val: str,
+    is_quoted: bool,
+    body: str,
+    match_start: int,
+    match_end: int,
+) -> Optional[str]:
+    """Return 'high', 'medium', 'low', or None (suppress false positive) for a username assignment."""
+    cleaned = val.strip()
+    if len(cleaned) < 2 or len(cleaned) > 64:
+        return None
+    low = cleaned.lower()
+    if low in _USERNAME_PLACEHOLDER_EXACT:
+        return None
+    if any(sub in low for sub in _USERNAME_PLACEHOLDER_SUBSTRINGS):
+        return None
+    if (cleaned.startswith("<") and cleaned.endswith(">")) or (
+        cleaned.startswith("[") and cleaned.endswith("]")
+    ):
+        return None
+    if len(set(cleaned)) <= 1:
+        return None
+    if cleaned.startswith("/") or "://" in cleaned:
+        return None
+    # Reject JS/code expressions or HTML/template markers
+    if any(ch in cleaned for ch in ("(", ")", ";", "<", ">", "{", "}", "?", "&", "|")):
+        return None
+    # Reject dotted i18n keys like auth.login.username (allow single dot like ops.admin or email on strong key)
+    if cleaned.count(".") >= 2 and "@" not in cleaned:
+        return None
+    # Reject multi-word prose / names like "John Doe" or "Enter your username"
+    if " " in cleaned and not key_name.lower().replace("-", "_").endswith("bind_dn"):
+        return None
+
+    key_norm = key_name.lower().replace("-", "_").replace(".", "_")
+    is_strong_key = key_norm in _STRONG_USERNAME_KEYS
+
+    # Reject unquoted generic values unless it's an uppercase ENV-style config line (e.g. USERNAME=svc_app)
+    if not is_quoted:
+        line_lo = body.rfind("\n", 0, match_start) + 1
+        line_hi = body.find("\n", match_end)
+        if line_hi == -1:
+            line_hi = len(body)
+        line_txt = body[line_lo:line_hi].strip()
+        is_env_line = bool(re.match(r"^[A-Z][A-Z0-9_.]*\s*=\s*\S", line_txt))
+        if not is_strong_key and not is_env_line:
+            return None
+        # Reject camelCase JS identifiers assigned without quotes (e.g. `db_user: currentUser`)
+        if not is_env_line and re.fullmatch(r"[a-z]+[A-Z][A-Za-z0-9]*", cleaned):
+            return None
+
+    # Allow valid email-form usernames on strong credential keys only (generic email is caught as Email Address)
+    if "@" in cleaned and not is_strong_key:
+        return None
+
+    # Check credential/connection context inside the same brace block or bounded statement
+    # (prevents unrelated nearby lines or words like "auth.login" from leaking into generic keys)
+    ctx_window = _enclosing_block_window(body, match_start, match_end)
+    self_lower = body[match_start:match_end].lower()
+    ctx_without_self = ctx_window.replace(self_lower, " ", 1) if self_lower else ctx_window
+    has_cred_context = bool(_CRED_NEARBY_RE.search(ctx_without_self))
+
+    # Reject generic `username: "alice"` style strings without nearby password/auth/host context
+    # unless it looks like a clear privileged/service handle
+    looks_service_handle = (
+        low in ("admin", "administrator", "root", "superuser", "postgres", "mysql", "sa", "sysadmin", "webmaster", "deploy")
+        or bool(re.search(r"(?:^|[_\-.])(?:svc|service|admin|ops|prod|deploy|bot|app|db|api|smtp|ftp)(?:[_\-.]|$)", low))
+    )
+    if not is_strong_key and not has_cred_context and not looks_service_handle:
+        return None
+
+    if is_strong_key and has_cred_context:
+        return "high"
+    if is_strong_key or (has_cred_context and looks_service_handle):
+        return "medium"
+    return "low"
 
 
 def _is_valid_email(addr: str, body: str, start: int) -> bool:
@@ -1317,6 +1470,28 @@ def _scan_text_core(
             )
         )
 
+    # 6b. Context-aware hardcoded username detection (paired with strong FP filtering)
+    for um in _USERNAME_KV_RE.finditer(body):
+        u_key = um.group("key")
+        u_quoted = um.group("qval") is not None
+        u_val = (um.group("qval") if u_quoted else um.group("uval")) or ""
+        u_conf = _assess_username_confidence(u_key, u_val, u_quoted, body, um.start(), um.end())
+        if u_conf is None:
+            continue
+        findings.append(
+            _make_finding(
+                secret_type="Hardcoded Username",
+                value=f"{u_key}={u_val}",
+                url=url,
+                source_file=source_file,
+                line=_line(um.start()),
+                detection_method="context_analysis",
+                confidence=u_conf,
+                classification="identity",
+                note=f"Hardcoded username assignment to '{u_key}'.",
+            )
+        )
+
     # 7. Email addresses with noise/asset/placeholder filtering
     for em in _EMAIL_RE.finditer(body):
         addr = em.group(0)
@@ -1604,6 +1779,7 @@ def summarize_secrets(secrets: Iterable[Dict[str, Any]]) -> Dict[str, int]:
     """Compute dynamic category counts for the [Secrets Detection] summary block."""
     deduped = deduplicate_secrets(secrets)
     api_keys = 0
+    usernames = 0
     passwords = 0
     aes_findings = 0
     firebase_configs = 0
@@ -1617,6 +1793,8 @@ def summarize_secrets(secrets: Iterable[Dict[str, Any]]) -> Dict[str, int]:
             aes_findings += 1
         elif "Firebase" in s_type:
             firebase_configs += 1
+        elif s_type == "Hardcoded Username":
+            usernames += 1
         elif s_type == "Hardcoded Password":
             passwords += 1
         elif s_cls == "api_key" or "API Key" in s_type:
@@ -1624,6 +1802,7 @@ def summarize_secrets(secrets: Iterable[Dict[str, Any]]) -> Dict[str, int]:
     return {
         "total": len(deduped),
         "api_keys": api_keys,
+        "usernames": usernames,
         "passwords": passwords,
         "aes_findings": aes_findings,
         "firebase_configs": firebase_configs,

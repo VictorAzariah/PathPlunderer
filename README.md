@@ -87,7 +87,7 @@ Instead of piping output between five unrelated scripts, PathPlunderer executes 
 - **Enhanced Passive Secrets Engine (ON by default, disable via `--no-secrets`)**: Scans responses, linked `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`/`.map`/`.json`/`.css`/`.env`/`.yaml`/config assets (strictly same-origin by default), and source-map `sourcesContent` with zero external key-validation calls:
   - Context-classified **Google API / Maps / Gemini / OAuth** keys and **Firebase** client configuration (`public_config`, `info`) vs. credentials (`Firebase Credential`, `Firebase Server Key`).
   - **Hardcoded AES Key & IV correlation** for CryptoJS (including obfuscated/minified `n().enc.Utf8.parse(...)` & `n().AES.encrypt(..., { iv, mode: CBC, padding: Pkcs7 })`), Node `createCipheriv`/`createDecipheriv`, Java `SecretKeySpec`/`IvParameterSpec`, Python `AES.new`, and PHP `openssl_encrypt`/`openssl_decrypt` — without flagging arbitrary 16/24/32-char strings.
-  - **Low-FP password & email detection** using meaningful variable names, placeholder/prose/code-reference filtering, and Shannon entropy + character-class confidence scoring.
+  - **Low-FP username, password & email detection** using meaningful variable names (`db_user`, `smtp_username`, `spring.datasource.username`, `username` paired with credential context, etc.), placeholder/prose/code-reference/i18n filtering, and Shannon entropy + character-class confidence scoring.
   - **Safe single-pass Base64 inspection**: Detects and decodes `Basic <base64>`, `Authorization: Bearer|Token|ApiKey <base64>`, `atob`, `Base64.parse`, `Buffer.from(..., "base64")`, text/JSON `data:*;base64,...` URIs, quoted `"<base64>"`, and bounded standalone standard/URL-safe Base64 literals — classifying inner secret hits & Basic Auth as `encoded_secret` and other readable Base64 payloads as `encoded_data` while preserving original `encoded_value`, source file, and line number with zero recursive decode loops.
   - **Location-aware deduplication**: Retains the same secret when found on different lines or in different files; suppresses exact duplicates only on the same line in the same file.
   - **Redacted console/log output** showing type, confidence, classification, `source_file:line`, and detection method (full structured metadata kept in JSON reports).
@@ -297,6 +297,7 @@ When headless browser discovery and secrets detection run, PathPlunderer also pr
 
   [Secrets Detection]
   API Keys                : ...
+  Hardcoded Usernames     : ...
   Potential Passwords     : ...
   AES Key/IV Findings     : ...
   Firebase Configurations : ...
@@ -522,7 +523,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 107 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 108 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md
