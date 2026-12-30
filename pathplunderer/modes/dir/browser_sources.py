@@ -54,6 +54,29 @@ from .asset_discovery import (
     is_sourcemap_url,
     parse_sourcemap_json,
 )
+from .endpoint_discovery import extract_link_references
+
+# Additional API / template-literal / file-path extractors for browser JS/TS/JSON sources
+_JS_TEMPLATE_PATH_RE = re.compile(
+    r'`((?:https?://[^`\s${}]+|/[a-zA-Z0-9_\-./]+)(?:\$\{[^}]+\}[a-zA-Z0-9_\-./]*)*)`'
+)
+_JS_API_LITERAL_RE = re.compile(
+    r'["\']((?:https?://[^\s"\'<>\\]+)?/(?:api|rest|graphql|gql|oauth|auth|admin|internal|v[1-9]\d*|webhooks?|uploads?|downloads?|exports?|files?|config|settings|health|metrics|status|swagger|openapi|ws)(?:/[a-zA-Z0-9_\-./?=&%:]*)?)["\']',
+    re.IGNORECASE,
+)
+_JS_FILE_LITERAL_RE = re.compile(
+    r'["\']((?:\.\.?/)?[a-zA-Z0-9_\-./]{1,220}\.(?:php|asp|aspx|jsp|do|action|json|jsonc|xml|yaml|yml|env|config|ini|cfg|conf|properties|sql|bak|old|zip|tar|gz|pdf|csv|xlsx|docx|txt|log|md|graphql|gql|html|htm|js|mjs|cjs|jsx|map|css)(?:\?[^"\'\s<>]{0,120})?)["\']',
+    re.IGNORECASE,
+)
+_MIME_LIKE_PREFIXES = (
+    "/json", "/html", "/xml", "/plain", "/javascript", "/css", "/png", "/jpeg",
+    "/jpg", "/gif", "/svg", "/webp", "/pdf", "/zip", "/form-data", "/octet-stream",
+    "/x-www-form-urlencoded", "/event-stream",
+)
+_MIME_EXACT_RE = re.compile(
+    r'^(?:application|text|image|audio|video|font|multipart)/[a-z0-9.+-]+$',
+    re.IGNORECASE,
+)
 
 # Extensions considered relevant text-based application assets
 BROWSER_ASSET_EXTS: frozenset[str] = frozenset({
@@ -143,6 +166,7 @@ class BrowserDiscoveryReport:
     recovered_sources: List[BrowserResource] = field(default_factory=list)
     original_sources: List[str] = field(default_factory=list)
     discovered_endpoints: List[str] = field(default_factory=list)
+    discovered_endpoint_sources: Dict[str, str] = field(default_factory=dict)
     source_maps_found: int = 0
     source_maps_parsed: int = 0
     source_map_urls: List[str] = field(default_factory=list)
@@ -940,12 +964,98 @@ def _http_fetch_text(
         return None, 0, str(exc)[:160]
 
 
+def _extract_api_and_file_urls(
+    source_url: str,
+    body: str,
+    *,
+    scope_url: str,
+    same_origin_only: bool = True,
+    content_type: str = "",
+    skip_relative_ts: bool = False,
+) -> List[str]:
+    """Extract same-origin API endpoints, links, assets, and file paths from browser/source-map text."""
+    if not body:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(raw_ref: str, *, is_template: bool = False) -> None:
+        cleaned = (raw_ref or "").strip().rstrip(",;)")
+        if not cleaned or cleaned in ("/", "//") or cleaned.startswith(("#", "data:", "blob:", "mailto:", "javascript:")):
+            return
+        if _MIME_EXACT_RE.fullmatch(cleaned):
+            return
+        if cleaned.lower().startswith(_MIME_LIKE_PREFIXES):
+            return
+        if is_template and "${" in cleaned:
+            cleaned = cleaned.split("${", 1)[0].rstrip("/")
+            if not cleaned or cleaned in ("/", "http:", "https:"):
+                return
+        if any(ch in cleaned for ch in ("<", ">", "{", "}", "\r", "\n", "\t", " ")):
+            return
+        if skip_relative_ts and url_extension(cleaned) in (".ts", ".tsx") and not cleaned.startswith(("http://", "https://")):
+            return
+
+        resolved = resolve_url(source_url, cleaned)
+        if not resolved or not _in_scope(resolved, scope_url, same_origin_only):
+            return
+        # Guard against MIME subtypes parsed as relative paths (e.g. 'application/json')
+        r_path = urlparse(resolved).path.lower()
+        if _MIME_EXACT_RE.fullmatch(r_path.lstrip("/")):
+            return
+        if r_path.rstrip("/") in ("", "/"):
+            return
+        if url_extension(resolved) in _BINARY_EXTS:
+            return
+
+        key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+
+    # 1. HTML/JS/CSS asset references (scripts, stylesheets, ES imports, dynamic imports, CommonJS require)
+    for ep_url, raw_a, _kind in extract_asset_references(
+        source_url,
+        body,
+        same_origin_only=same_origin_only,
+        content_type=content_type,
+    ):
+        if skip_relative_ts and url_extension(ep_url) in (".ts", ".tsx") and raw_a.startswith("."):
+            continue
+        _add(ep_url)
+
+    # 2. General endpoint/link references (fetch, axios, $.ajax, url:/endpoint:/route:, HTML attrs, CSS url())
+    for lnk_url, raw_l in extract_link_references(
+        source_url,
+        body,
+        same_origin_only=same_origin_only,
+        content_type=content_type,
+    ):
+        if skip_relative_ts and url_extension(lnk_url) in (".ts", ".tsx") and raw_l.startswith("."):
+            continue
+        _add(lnk_url)
+
+    # 3. Template-literal API paths (e.g. `/api/v1/users/${id}`)
+    for tm in _JS_TEMPLATE_PATH_RE.finditer(body):
+        _add(tm.group(1), is_template=True)
+
+    # 4. Explicit API/route path literals
+    for am in _JS_API_LITERAL_RE.finditer(body):
+        _add(am.group(1))
+
+    # 5. Relative & absolute application file path literals (skip pure relative .ts imports in source maps)
+    for fm in _JS_FILE_LITERAL_RE.finditer(body):
+        _add(fm.group(1))
+
+    return out
+
+
 def _post_process_resources_and_sourcemaps(
     state: _CdpCollectorState,
     report: BrowserDiscoveryReport,
     config: BrowserDiscoveryConfig,
 ) -> None:
-    """Discover & parse source maps, recover original TS/JS sources, and extract endpoints."""
+    """Discover & parse source maps, recover original TS/JS sources, and extract API & file endpoints."""
     resources = list(state.resources_by_key.values())
     report.resources = resources
     report.worker_targets_count = sum(1 for t in state.child_sessions.values() if "worker" in t)
@@ -955,7 +1065,14 @@ def _post_process_resources_and_sourcemaps(
         if _in_scope(res.url, report.target_url, config.same_origin_only):
             seen_endpoints.add(state._res_key(res.url))
 
-    # Extract additional endpoints and source-map references from every downloaded body
+    def _record_endpoint(ep_url: str, source_ref: str) -> None:
+        ek = state._res_key(ep_url)
+        if ek not in seen_endpoints:
+            seen_endpoints.add(ek)
+            report.discovered_endpoints.append(ep_url)
+            report.discovered_endpoint_sources[ep_url] = source_ref
+
+    # Extract API endpoints, files, and source-map references from every downloaded body
     for res in resources:
         if not res.downloaded or not res.body:
             continue
@@ -972,16 +1089,14 @@ def _post_process_resources_and_sourcemaps(
             if res.source_map_url:
                 state.record_sourcemap_candidate(res.url, res.source_map_url)
 
-        for ep_url, _raw, _kind in extract_asset_references(
+        for ep_url in _extract_api_and_file_urls(
             res.url,
             res.body,
+            scope_url=report.target_url,
             same_origin_only=config.same_origin_only,
             content_type=res.mime_type,
         ):
-            ek = state._res_key(ep_url)
-            if ek not in seen_endpoints:
-                seen_endpoints.add(ek)
-                report.discovered_endpoints.append(ep_url)
+            _record_endpoint(ep_url, res.url)
 
     if not config.enable_sourcemaps:
         return
@@ -1101,16 +1216,15 @@ def _post_process_resources_and_sourcemaps(
                 )
                 report.recovered_sources.append(rec_src)
                 if ok:
-                    for ep_url, _raw, _kind in extract_asset_references(
+                    for ep_url in _extract_api_and_file_urls(
                         report.target_url,
                         body_txt,
+                        scope_url=report.target_url,
                         same_origin_only=config.same_origin_only,
                         content_type="application/javascript",
+                        skip_relative_ts=True,
                     ):
-                        ek = state._res_key(ep_url)
-                        if ek not in seen_endpoints:
-                            seen_endpoints.add(ek)
-                            report.discovered_endpoints.append(ep_url)
+                        _record_endpoint(ep_url, f"{map_url} -> {orig_path}")
             else:
                 # No sourcesContent: attempt safe same-origin HTTP retrieval if resolvable
                 cand_url = _resolve_sourcemap_source_url(map_url, orig_path, parsed_map.source_root)
@@ -1158,6 +1272,16 @@ def _post_process_resources_and_sourcemaps(
         with ThreadPoolExecutor(max_workers=max(1, config.max_concurrency)) as ex:
             for rec in ex.map(_fetch_missing, dedup_queue):
                 report.recovered_sources.append(rec)
+                if rec.downloaded and rec.body:
+                    for ep_url in _extract_api_and_file_urls(
+                        rec.url,
+                        rec.body,
+                        scope_url=report.target_url,
+                        same_origin_only=config.same_origin_only,
+                        content_type="application/javascript",
+                        skip_relative_ts=True,
+                    ):
+                        _record_endpoint(ep_url, rec.url)
 
 
 def _wait_for_settle(state: _CdpCollectorState, config: BrowserDiscoveryConfig) -> None:

@@ -398,3 +398,91 @@ def test_real_headless_browser_no_browser_skips_launch(make_server, tmp_path):
     scanner.checkAndRun()
     assert scanner.browser_report is None
     assert srv.count_requests("/only_browser.js") == 0
+
+
+def test_browser_source_extracts_api_endpoints_files_and_dedups_globally(make_server, tmp_path):
+    _require_browser()
+
+    main_js = (
+        'fetch("/api/v1/users");\n'
+        'const tpl = `/api/v2/orders/${orderId}`;\n'
+        'const docFile = "/downloads/report.pdf";\n'
+        'const dupFromAll = "/shared.json";\n'
+        'const skipMime = "application/json";\n'
+        '//# sourceMappingURL=main.js.map\n'
+    )
+    ts_api_src = (
+        'export const getProfile = () => fetch("/api/from-ts-source");\n'
+        'export const extraCfg = "/config/runtime.json";\n'
+    )
+    sm_json = json.dumps({
+        "version": 3,
+        "file": "main.js",
+        "sources": ["src/api/client.ts"],
+        "sourcesContent": [ts_api_src],
+        "mappings": "",
+    })
+    routes = {
+        "/": (200, {"Content-Type": "text/html"}, b'<html><a href="/shared.json">s</a><script src="/assets/main.js"></script></html>'),
+        "/assets/main.js": (200, {"Content-Type": "application/javascript"}, main_js.encode("utf-8")),
+        "/assets/main.js.map": (200, {"Content-Type": "application/json"}, sm_json.encode("utf-8")),
+        "/shared.json": (200, {"Content-Type": "application/json"}, b'{"shared":true}'),
+        "/api/v1/users": (200, {"Content-Type": "application/json"}, b'[{"id":1}]'),
+        "/api/v2/orders": (200, {"Content-Type": "application/json"}, b'{"orders":[]}'),
+        "/api/from-ts-source": (200, {"Content-Type": "application/json"}, b'{"ok":true}'),
+        "/downloads/report.pdf": (200, {"Content-Type": "application/pdf"}, b"%PDF-1.4"),
+        "/config/runtime.json": (200, {"Content-Type": "application/json"}, b'{"mode":"dev"}'),
+    }
+    srv = make_server(lambda m, p, h, b: routes.get(p, (404, {}, b"")))
+
+    # Include /shared.json and /assets/main.js in wordlist so dirbust, crawl, browser, AND endpoint extraction all see them
+    wl = tmp_path / "wl.txt"
+    wl.write_text("shared.json\nassets/main.js\napi/v1/users\n", encoding="utf-8")
+
+    out_jsonl = tmp_path / "dedup.jsonl"
+    scanner = PathPlunderer(
+        url=srv.base_url,
+        wordfile=str(wl),
+        threads=4,
+        crawl=True,
+        probe=True,
+        browser=True,
+        browser_settle_time=0.8,
+        browser_timeout=20.0,
+        output_jsonl=str(out_jsonl),
+        quiet=True,
+        no_progress=True,
+        no_color=True,
+    )
+    results = scanner.checkAndRun()
+
+    # Every API endpoint and file from browser JS & source map must be discovered
+    result_paths = [urlparse(r.url).path for r in results]
+    result_set = set(result_paths)
+    for expected in (
+        "/shared.json",
+        "/assets/main.js",
+        "/assets/main.js.map",
+        "/api/v1/users",
+        "/api/v2/orders",
+        "/api/from-ts-source",
+        "/downloads/report.pdf",
+        "/config/runtime.json",
+    ):
+        assert expected in result_set, f"Missing expected endpoint/file: {expected} in {sorted(result_set)}"
+    assert "/application/json" not in result_set
+
+    # Strict cross-phase deduplication: ZERO repeated canonical URLs across dirbust, crawl, browser, probe, etc.
+    norm_keys = [scanner.registry.endpoint_key(r.url) for r in results if "403BYPASS" not in r.note and not r.note.startswith("PARAM")]
+    assert len(norm_keys) == len(set(norm_keys)), f"Duplicate URLs found: {[u for u in result_paths if result_paths.count(u) > 1]}"
+
+    # JSONL output matches deduplicated result count exactly
+    jsonl_rows = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(jsonl_rows) == len(results)
+    jsonl_keys = [scanner.registry.endpoint_key(row["url"]) for row in jsonl_rows]
+    assert len(jsonl_keys) == len(set(jsonl_keys))
+
+    # Browser summary exposes extracted endpoint count
+    assert scanner.browser_report is not None
+    assert len(scanner.browser_report.discovered_endpoints) >= 4
+

@@ -384,6 +384,8 @@ class PathPlunderer:
             self.methods = "POST"
 
         # ── State & subsystems ──
+        self._reported_output_keys: Set[str] = set()
+        self._reported_result_index: Dict[str, int] = {}
         self.results: List[ScanResult] = []
         self.found_paths: List[str] = []
         self.discovered_exts: Set[str] = set()
@@ -597,10 +599,44 @@ class PathPlunderer:
             return f"  {url_s}{metrics}{redir}{note}{sec}"
         return f"  {sc_s}  {meth_s}{metrics}  {url_s}{redir}{note}{sec}"
 
+    def _result_dedup_key(self, result: ScanResult) -> str:
+        """Compute canonical global output dedup key across dirbusting, crawl, browser, probe, and wayback."""
+        ep_key = self.registry.endpoint_key(result.url)
+        note_up = (result.note or "").upper()
+        if note_up.startswith("PARAM"):
+            return f"param|{ep_key}|{result.method}|{result.note}"
+        if "403BYPASS" in note_up:
+            return f"bypass|{result.method}|{result.url.strip()}"
+        return ep_key
+
     def _record_and_print_result(self, result: ScanResult, *, print_line: bool = True) -> None:
+        dedup_key = self._result_dedup_key(result)
+        is_special = dedup_key.startswith(("param|", "bypass|"))
+        upgraded = False
         with self._lock:
-            self.results.append(result)
-        if print_line:
+            if dedup_key in self._reported_output_keys:
+                # Allow live --list-dir result to upgrade an untested DIR-LISTING-ENTRY placeholder in place
+                existing_idx = self._reported_result_index.get(dedup_key)
+                if (
+                    not is_special
+                    and existing_idx is not None
+                    and self.results[existing_idx].status == 0
+                    and not self.results[existing_idx].tested
+                    and result.status > 0
+                    and result.tested
+                ):
+                    self.results[existing_idx] = result
+                    upgraded = True
+                else:
+                    return
+            else:
+                self._reported_output_keys.add(dedup_key)
+                self._reported_result_index[dedup_key] = len(self.results)
+                self.results.append(result)
+                if not is_special:
+                    self.registry.try_claim_report(result.url)
+
+        if print_line or upgraded:
             line = self._format_result(result)
             with self._print_lock:
                 tqdm.write(line)
@@ -649,8 +685,12 @@ class PathPlunderer:
                 discovery_source=discovery_source,
                 tested=True,
             )
+            dk = self._result_dedup_key(listing_res)
             with self._lock:
-                self.results.append(listing_res)
+                if dk not in self._reported_output_keys:
+                    self._reported_output_keys.add(dk)
+                    self._reported_result_index[dk] = len(self.results)
+                    self.results.append(listing_res)
 
         # Record parsed entries passively WITHOUT issuing HTTP requests per item
         for entry in listing.entries:
@@ -670,8 +710,12 @@ class PathPlunderer:
                     discovery_source="dir_listing_parse",
                     tested=False,
                 )
+                ek = self._result_dedup_key(entry_res)
                 with self._lock:
-                    self.results.append(entry_res)
+                    if ek not in self._reported_output_keys:
+                        self._reported_output_keys.add(ek)
+                        self._reported_result_index[ek] = len(self.results)
+                        self.results.append(entry_res)
                 if self.logfile:
                     self._log(f"  [DIR-LIST-ENTRY] {'DIR ' if entry.is_dir else 'FILE'} {entry.url}")
 
@@ -1631,6 +1675,9 @@ class PathPlunderer:
                     # Record browser-collected resources in main results & feed into secrets pipeline
                     for bres in br_report.resources:
                         self._browser_resource_index[bres.url] = bres
+                        if bres.downloaded:
+                            # Mark as already fetched so crawl/probe/secrets-crawl do not re-request it
+                            self.registry.mark_requested(bres.url)
                         if bres.downloaded and bres.body:
                             with self._lock:
                                 self._crawl_page_bodies.append((bres.url, bres.body))
@@ -1643,27 +1690,26 @@ class PathPlunderer:
                                         "from_source_map": False,
                                     }
                         if bres.status_code in self.codes or (bres.status_code == 0 and bres.downloaded):
-                            if self.registry.try_claim_report(bres.url):
-                                sc_out = bres.status_code or 200
-                                note_parts = ["BROWSER", bres.origin_source.upper()]
-                                if bres.resource_type and bres.resource_type != "Other":
-                                    note_parts.append(bres.resource_type)
-                                self._record_and_print_result(
-                                    ScanResult(
-                                        url=bres.url,
-                                        status=sc_out,
-                                        size=bres.size_bytes,
-                                        lines=bres.body.count("\n") + 1 if bres.body.strip() else 0,
-                                        words=len(bres.body.split()) if bres.body.strip() else 0,
-                                        method="CDP",
-                                        note=" | ".join(note_parts),
-                                        content_type=bres.mime_type.split(";", 1)[0].strip(),
-                                        source_page=self.url,
-                                        discovery_source=f"browser_{bres.origin_source}",
-                                        tested=bres.downloaded,
-                                    ),
-                                    print_line=True,
-                                )
+                            sc_out = bres.status_code or 200
+                            note_parts = ["BROWSER", bres.origin_source.upper()]
+                            if bres.resource_type and bres.resource_type != "Other":
+                                note_parts.append(bres.resource_type)
+                            self._record_and_print_result(
+                                ScanResult(
+                                    url=bres.url,
+                                    status=sc_out,
+                                    size=bres.size_bytes,
+                                    lines=bres.body.count("\n") + 1 if bres.body.strip() else 0,
+                                    words=len(bres.body.split()) if bres.body.strip() else 0,
+                                    method="CDP",
+                                    note=" | ".join(note_parts),
+                                    content_type=bres.mime_type.split(";", 1)[0].strip(),
+                                    source_page=self.url,
+                                    discovery_source=f"browser_{bres.origin_source}",
+                                    tested=bres.downloaded,
+                                ),
+                                print_line=True,
+                            )
 
                     # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) into secrets pipeline
                     for sres in br_report.recovered_sources:
@@ -1679,30 +1725,101 @@ class PathPlunderer:
                                     "source_map_url": sres.parent_map_url,
                                 }
                         if sres.origin_source == "source_map_http" and sres.downloaded:
-                            if self.registry.try_claim_report(sres.url):
+                            self.registry.mark_requested(sres.url)
+                            self._record_and_print_result(
+                                ScanResult(
+                                    url=sres.url,
+                                    status=sres.status_code or 200,
+                                    size=sres.size_bytes,
+                                    lines=sres.body.count("\n") + 1 if sres.body.strip() else 0,
+                                    words=len(sres.body.split()) if sres.body.strip() else 0,
+                                    method="GET",
+                                    note=f"SOURCE-MAP | orig:{sres.original_source_path}",
+                                    source_page=sres.parent_map_url,
+                                    discovery_source="source_map_http",
+                                    tested=True,
+                                ),
+                                print_line=True,
+                            )
+
+                    # Verify, crawl (when enabled), and report unique API endpoints & files found in browser sources
+                    _api_path_re = re.compile(
+                        r'/(?:api|rest|graphql|gql|oauth|auth|admin|internal|v[1-9]\d*|webhooks?|swagger|openapi)(?:/|$)',
+                        re.IGNORECASE,
+                    )
+                    ep_candidates: List[Tuple[str, str, str]] = []
+                    seen_ep_keys: Set[str] = set()
+                    for ep_u in br_report.discovered_endpoints:
+                        if not same_origin(ep_u, self.url) or any(p in ep_u for p in self.dont_scan):
+                            continue
+                        ek = self.registry.endpoint_key(ep_u)
+                        if ek in seen_ep_keys or ek in self._reported_output_keys:
+                            continue
+                        if self.registry.is_requested(ep_u):
+                            continue
+                        seen_ep_keys.add(ek)
+                        src_ref = br_report.discovered_endpoint_sources.get(ep_u, self.url)
+                        tag = "BROWSER-API" if _api_path_re.search(urlparse(ep_u).path or "") else "BROWSER-ENDPOINT"
+                        self.registry.register_discovery(
+                            ep_u,
+                            source_page=src_ref,
+                            discovery_source="browser_endpoint",
+                        )
+                        ep_candidates.append((ep_u, src_ref, tag))
+
+                    if ep_candidates and not self._interrupt.is_aborted(br_cancel):
+                        if self.crawl:
+                            ep_tasks = [
+                                CrawlTask(
+                                    url=ep_u,
+                                    depth=1,
+                                    source_page=src_ref,
+                                    discovery_source="browser_endpoint",
+                                    note_tag=tag,
+                                )
+                                for ep_u, src_ref, tag in ep_candidates
+                            ]
+                            self._run_crawl_from_seeds(ep_tasks, cancel_event=br_cancel)
+                        else:
+                            def _check_browser_ep(item: Tuple[str, str, str]) -> None:
+                                ep_u, src_ref, tag = item
+                                if not self._interrupt.wait_until_resumed(br_cancel):
+                                    return
+                                if not self.registry.try_claim_request(ep_u):
+                                    return
+                                resp = self.http_client.request("GET", ep_u, allow_redirects=False, cancel_event=br_cancel)
+                                if resp is None or resp.status_code not in self.codes:
+                                    return
+                                if self._should_filter(resp, request_url=ep_u):
+                                    return
+                                content_b = getattr(resp, "content", b"") or b""
+                                bt = getattr(resp, "text", "") or ""
+                                ct = (resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else "").split(";", 1)[0].strip()
+                                redir = resp.headers.get("Location", "") if resp.status_code in (301, 302, 303, 307, 308) else ""
+                                if self.do_extract_secrets and resp.status_code < 400 and bt:
+                                    with self._lock:
+                                        self._pending_secret_urls.append((ep_u, bt))
+                                        self._crawl_page_bodies.append((ep_u, bt))
                                 self._record_and_print_result(
                                     ScanResult(
-                                        url=sres.url,
-                                        status=sres.status_code or 200,
-                                        size=sres.size_bytes,
-                                        lines=sres.body.count("\n") + 1 if sres.body.strip() else 0,
-                                        words=len(sres.body.split()) if sres.body.strip() else 0,
+                                        url=ep_u,
+                                        status=resp.status_code,
+                                        size=len(content_b),
+                                        lines=bt.count("\n") + 1 if bt.strip() else 0,
+                                        words=len(bt.split()) if bt.strip() else 0,
+                                        redirect=redir,
                                         method="GET",
-                                        note=f"SOURCE-MAP | orig:{sres.original_source_path}",
-                                        source_page=sres.parent_map_url,
-                                        discovery_source="source_map_http",
+                                        note=tag,
+                                        content_type=ct,
+                                        source_page=src_ref,
+                                        discovery_source="browser_endpoint",
                                         tested=True,
                                     ),
                                     print_line=True,
                                 )
 
-                    # Record additional same-origin endpoints found inside browser scripts / source maps
-                    for ep_u in br_report.discovered_endpoints:
-                        self.registry.register_discovery(
-                            ep_u,
-                            source_page=self.url,
-                            discovery_source="browser_endpoint",
-                        )
+                            with ThreadPoolExecutor(max_workers=max(1, min(self.threads, 16))) as ep_ex:
+                                list(ep_ex.map(_check_browser_ep, ep_candidates))
 
                     tqdm.write(
                         f"{cyn}  [BROWSER] {br_report.engine}: "
@@ -1710,7 +1827,8 @@ class PathPlunderer:
                         f"{br_report.resources_retrieved} retrieved, "
                         f"{br_report.js_sources} JS source(s), "
                         f"{br_report.source_maps_found} source map(s), "
-                        f"{br_report.original_sources_found} original source(s).{rst}"
+                        f"{br_report.original_sources_found} original source(s), "
+                        f"{len(br_report.discovered_endpoints)} endpoint(s)/file(s) extracted.{rst}"
                     )
                 else:
                     tqdm.write(f"{yel}  [BROWSER] Status: {br_report.status} — continuing without browser results.{rst}")
@@ -2042,6 +2160,7 @@ class PathPlunderer:
             tqdm.write(f"  Source Maps Found       : {br.source_maps_found}")
             tqdm.write(f"  Source Maps Parsed      : {br.source_maps_parsed}")
             tqdm.write(f"  Original Sources Found  : {br.original_sources_found}")
+            tqdm.write(f"  Endpoints Extracted     : {len(br.discovered_endpoints)}")
             tqdm.write(f"  Resources Analyzed      : {br.resources_analyzed}")
 
         sec_counts = summarize_secrets(self.all_secrets)
@@ -2117,6 +2236,8 @@ class PathPlunderer:
                         "source_maps_parsed": self.browser_report.source_maps_parsed,
                         "original_sources_found": self.browser_report.original_sources_found,
                         "original_sources": self.browser_report.original_sources,
+                        "endpoints_extracted": len(self.browser_report.discovered_endpoints),
+                        "discovered_endpoints": self.browser_report.discovered_endpoints,
                         "resources_analyzed": self.browser_report.resources_analyzed,
                         "cdp_scripts_enumerated": self.browser_report.cdp_scripts_enumerated,
                         "cdp_scripts_retrieved": self.browser_report.cdp_scripts_retrieved,
