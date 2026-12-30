@@ -105,26 +105,16 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 
 | Capability | PathPlunderer v4.4.0 | Gobuster | Dirsearch | ffuf | Feroxbuster |
 |---|---|---|---|---|---|
-| **Headless Browser Sources Discovery** (Chromium/Edge CDP & Playwright) | ✅ Default ON (`--no-browser`) | ❌ | ❌ | ❌ | ❌ |
-| **Dynamic JS Chunk, Frame & Worker** Capture (`Debugger.scriptParsed`) | ✅ Settling window + CDP | ❌ | ❌ | ❌ | ❌ |
+| **Headless Browser Sources Discovery** (CDP / Playwright, dynamic chunks & workers) | ✅ Default ON (`--no-browser`) | ❌ | ❌ | ❌ | ❌ |
 | **Source-Map Discovery & TS/TSX Recovery** (`sourcesContent` + fallback) | ✅ Default ON (`--no-sourcemaps`) | ❌ | ❌ | ❌ | ❌ |
-| **Auto `robots.txt` & Multi-Format `*sitemap*`** (`.gz`, index, multi-base) | ✅ Default ON + depth cap | ❌ | ⚠️ Basic | ❌ | ⚠️ Opt-in (`-e`) |
-| Live Queue Recursive **HTML/JS/TS/CSS/Import Crawler** | ✅ Built-in | ❌ | ❌ | ❌ | ✅ Link extraction |
-| **All-Directory Curated Sensitive-File Probe** (categorized `KNOWN_PATHS`) | ✅ Default ON (`--no-probe`) | ❌ | ❌ | ❌ | ❌ |
-| **Enhanced Passive Secrets** (API/Firebase/AES Key+IV/Base64/Low-FP) | ✅ Default ON (`--no-secrets`) | ❌ | ❌ | ❌ | ❌ |
-| **Location-Aware Secret Dedup** + **Redacted Logs** + Summary Counters | ✅ `(file, line, value)` | N/A | N/A | N/A | N/A |
-| **Default Status Codes** (`200-399,401,403,500-599`) Across All Phases | ✅ Dirbust + Crawl + Probe | ⚠️ Manual flags | ⚠️ Configurable | ⚠️ Match/Filter | ⚠️ Configurable |
-| **Multi-Probe Soft-404 / Wildcard** + `429`/`503` `Retry-After` Backoff | ✅ Built-in | ⚠️ Basic length | ✅ Built-in | ⚠️ Auto-calibrate | ✅ Auto-calibrate |
-| Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
-| **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** + **`--cw quick`** | ✅ RAFT-medium preset | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
-| **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
-| **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
-| Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
-| Built-in **403 Bypass** + **Param Miner** + **Wayback CDX** + **WP Detect** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **Global Cross-Phase Output Deduplication** (no duplicate files/URLs) | ✅ Single canonical output across all phases | N/A | ⚠️ Partial | ⚠️ Per-run | ✅ Per-run |
-| Checkpoints (`--save-state`/`--resume`) + `JSON/JSONL/CSV` | ✅ Dedup-safe resume | ⚠️ Text/JSON | ✅ | ✅ | ✅ State/JSON |
-| Subdomain + VHost + Fuzz + Multi-Cloud + XML-RPC Modes | ✅ All 6 built-in | ⚠️ Subdomain/VHost/S3 | ❌ Dir only | ⚠️ Generic fuzzer | ❌ Dir only |
+| **Live Recursive Crawling** (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports) | ✅ Default ON | ❌ | ⚠️ Basic | ❌ | ✅ Link extraction |
+| **All-Directory Sensitive-File Probing** (curated `KNOWN_PATHS`) | ✅ Default ON (`--no-probe`) | ❌ | ❌ | ❌ | ❌ |
+| **Passive Secrets Scanning** (API/Firebase/AES Key+IV/Base64/usernames/passwords) | ✅ Default ON (`--no-secrets`) | ❌ | ❌ | ❌ | ❌ |
+| **Soft-404 / Wildcard Filtering & `429`/`503` Backoff** | ✅ Built-in | ⚠️ Basic | ✅ Built-in | ⚠️ Auto-calibrate | ✅ Auto-calibrate |
+| **403 Bypass, Param Miner, Wayback & Open Dir Listing** | ✅ Built-in | ❌ | ❌ | ❌ | ❌ |
+| **Interactive `Ctrl+C` Control & Smart Static-Skip** | ✅ Skip dir / quit / continue | ❌ Aborts | ⚠️ Pause / quit | ❌ Aborts | ⚠️ Cancel / menu |
+| **73 Bundled Wordlists & Interactive Selector** (`--cw quick` preset) | ✅ Built-in | ❌ Manual | ⚠️ Minimal | ❌ Manual | ❌ Manual |
+| **Multi-Mode Suite** (`dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, `xmlrpc`) | ✅ All 6 | ⚠️ Subdomain/VHost/S3 | ❌ Dir only | ⚠️ Fuzzer | ❌ Dir only |
 
 ---
 
