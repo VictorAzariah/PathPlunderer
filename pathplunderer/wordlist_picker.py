@@ -17,9 +17,11 @@ _ORIG_BUILTIN_INPUT = builtins.input
 _MODE_RECOMMENDED: Dict[str, List[str]] = {
     "dir": [
         "common.txt",
-        "small.txt",
         "directory-list-2.3-small.txt",
         "directory-list-2.3-medium.txt",
+        "raft-medium-directories.txt",
+        "raft-medium-files.txt",
+        "raft-medium-words.txt",
         "raft-large-directories.txt",
         "raft-large-words.txt",
         "big.txt",
@@ -59,6 +61,9 @@ _LIST_DESCRIPTIONS: Dict[str, str] = {
     "directory-list-2.3-small.txt": "DirBuster small",
     "directory-list-2.3-medium.txt": "DirBuster medium — thorough coverage",
     "directory-list-2.3-big.txt": "DirBuster big — deep exhaustive scan",
+    "raft-medium-directories.txt": "RAFT medium directory list",
+    "raft-medium-files.txt": "RAFT medium file list",
+    "raft-medium-words.txt": "RAFT medium combined words",
     "raft-large-directories.txt": "RAFT large directory list",
     "raft-large-words.txt": "RAFT large combined words",
     "api-endpoints.txt": "REST/API path discovery & fuzzing",

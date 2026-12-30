@@ -37,6 +37,7 @@ def test_duplicate_heavy_wordlist_and_large_links(make_server, tmp_path):
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,
+        probe=False,
         max_crawl_pages=15,
         max_crawl_requests=20,
         quiet=True,
@@ -134,8 +135,8 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
     pkg_dir.mkdir(parents=True)
     launcher = install_dir / "PathPlunderer.py"
     launcher.write_text("LAUNCHER_ORIGINAL\n", encoding="utf-8")
-    (pkg_dir / "__init__.py").write_text("VERSION = '4.3.1'\n", encoding="utf-8")
-    (pkg_dir / "version.py").write_text('VERSION = "4.3.1"\n', encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("VERSION = '4.4.0'\n", encoding="utf-8")
+    (pkg_dir / "version.py").write_text('VERSION = "4.4.0"\n', encoding="utf-8")
 
     # 1. Legacy single-file payload must be refused without touching disk files
     class _FakeResp:
@@ -154,8 +155,8 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
 
     def fake_urlopen_legacy(url, timeout=15):
         if "version.py" in url:
-            return _FakeResp(200, b'VERSION = "4.4"\n')
-        return _FakeResp(200, b'#!/usr/bin/env python3\n# PathPlunderer legacy\nVERSION = "4.4"\n')
+            return _FakeResp(200, b'VERSION = "4.5.0"\n')
+        return _FakeResp(200, b'#!/usr/bin/env python3\n# PathPlunderer legacy\nVERSION = "4.5.0"\n')
 
     with patch("urllib.request.urlopen", side_effect=fake_urlopen_legacy):
         ok = version_mod._do_self_update(install_root=install_dir)
@@ -167,24 +168,24 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("PathPlunderer-main/PathPlunderer.py", "LAUNCHER_NEW\n")
-        zf.writestr("PathPlunderer-main/setup.py", "# setup 4.4\n")
+        zf.writestr("PathPlunderer-main/setup.py", "# setup 4.5\n")
         zf.writestr("PathPlunderer-main/Wordlists/common.txt", "admin\n")
-        zf.writestr("PathPlunderer-main/pathplunderer/__init__.py", "__version__ = '4.4'\n")
-        zf.writestr("PathPlunderer-main/pathplunderer/version.py", 'VERSION = "4.4"\n')
+        zf.writestr("PathPlunderer-main/pathplunderer/__init__.py", "__version__ = '4.5.0'\n")
+        zf.writestr("PathPlunderer-main/pathplunderer/version.py", 'VERSION = "4.5.0"\n')
     zip_bytes = buf.getvalue()
 
     def fake_urlopen_zip(url, timeout=15):
         if "version.py" in url:
-            return _FakeResp(200, b'VERSION = "4.4"\n')
+            return _FakeResp(200, b'VERSION = "4.5.0"\n')
         return _FakeResp(200, zip_bytes)
 
     with patch("urllib.request.urlopen", side_effect=fake_urlopen_zip):
         ok2 = version_mod._do_self_update(install_root=install_dir)
     assert ok2 is True
     assert launcher.read_text(encoding="utf-8") == "LAUNCHER_NEW\n"
-    assert (install_dir / "setup.py").read_text(encoding="utf-8") == "# setup 4.4\n"
+    assert (install_dir / "setup.py").read_text(encoding="utf-8") == "# setup 4.5\n"
     assert (install_dir / "Wordlists" / "common.txt").read_text(encoding="utf-8") == "admin\n"
-    assert 'VERSION = "4.4"' in (pkg_dir / "version.py").read_text(encoding="utf-8")
+    assert 'VERSION = "4.5.0"' in (pkg_dir / "version.py").read_text(encoding="utf-8")
 
     # 3. Fast version pre-check skips archive download when already up-to-date
     archive_called = False
@@ -192,7 +193,7 @@ def test_self_update_refuses_legacy_single_file_and_applies_modular_zip(tmp_path
     def fake_urlopen_uptodate(url, timeout=15):
         nonlocal archive_called
         if "version.py" in url:
-            return _FakeResp(200, b'VERSION = "4.3.1"\n')
+            return _FakeResp(200, b'VERSION = "4.4.0"\n')
         archive_called = True
         return _FakeResp(200, b"")
 

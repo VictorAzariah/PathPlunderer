@@ -7,9 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-from ...constants import KNOWN_PATHS, PROBE_EXTS
+from ...constants import DEFAULT_MAX_PROBE_DIRS, KNOWN_PATHS, PROBE_EXTS
 from ...core.deduplication import DeduplicationRegistry
-from ...core.response_analyzer import extract_secrets
+from ...core.secrets import extract_secrets, redact_secret, secret_dedup_key
 from ...core.url_utils import (
     canonicalize_url,
     expand_url_with_context_paths,
@@ -37,6 +37,8 @@ class ProbeRunner:
         request_fn: Callable[..., Any],
         on_result: Callable[[ScanResult, str], None],
         probe_paths: Optional[List[str]] = None,
+        allowed_codes: Optional[Set[int]] = None,
+        max_probe_dirs: int = DEFAULT_MAX_PROBE_DIRS,
         threads: int = 50,
         dont_scan: Optional[List[str]] = None,
         do_extract_secrets: bool = False,
@@ -53,6 +55,8 @@ class ProbeRunner:
         self.request_fn = request_fn
         self.on_result = on_result
         self.probe_paths = list(probe_paths or [])
+        self.allowed_codes = set(allowed_codes) if allowed_codes is not None else None
+        self.max_probe_dirs = max(1, int(max_probe_dirs))
         self.threads = max(1, int(threads))
         self.dont_scan = dont_scan or []
         self.do_extract_secrets = do_extract_secrets
@@ -101,8 +105,9 @@ class ProbeRunner:
             seen_keys.add(key)
             candidates.append((url, src_page, ctx_label))
 
-        # 1. Context directories: default scanned dirs + additional --probe-path roots
-        dir_contexts: List[Tuple[str, str]] = [(d.rstrip("/"), "target") for d in dirs]
+        # 1. Context directories: default scanned/discovered dirs (capped) + additional --probe-path roots
+        capped_dirs = list(dirs)[: self.max_probe_dirs]
+        dir_contexts: List[Tuple[str, str]] = [(d.rstrip("/"), "target") for d in capped_dirs]
         for pp in self.probe_paths:
             if not pp or not pp.strip():
                 continue
@@ -156,10 +161,10 @@ class ProbeRunner:
         red = "" if self.no_color else Fore.RED
         rst = "" if self.no_color else Fore.RESET
 
-        dir_cnt = len(dirs) + len(self.probe_paths)
+        dir_cnt = min(len(dirs), self.max_probe_dirs) + len(self.probe_paths)
         tqdm.write(
             f"{cyn}\n  [PROBE] Checking {len(targets)} paths across {dir_cnt} context"
-            f"{'y' if dir_cnt == 1 else 'ies'}...{rst}"
+            f"{'' if dir_cnt == 1 else 's'}...{rst}"
         )
 
         found = 0
@@ -177,6 +182,8 @@ class ProbeRunner:
             sc = resp.status_code
             if sc in (404, 400, 410):
                 return
+            if self.allowed_codes is not None and sc not in self.allowed_codes:
+                return
             if self.response_filter.should_filter(resp, request_url=url):
                 return
             if not self.registry.try_claim_report(url):
@@ -188,7 +195,13 @@ class ProbeRunner:
             lines = body.count("\n") + 1 if body.strip() else 0
             words = len(body.split()) if body.strip() else 0
             ct = (resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else "").split(";", 1)[0].strip()
-            note = "PROBE" if ctx_label in ("source", "target") else f"PROBE | {ctx_label}"
+            parsed_url = urlparse(url)
+            probe_dir = parsed_url.path.rsplit("/", 1)[0] + "/" if "/" in parsed_url.path else "/"
+            probe_file = parsed_url.path.rsplit("/", 1)[-1] or "/"
+            if ctx_label in ("source", "target"):
+                note = f"PROBE | dir:{probe_dir} | file:{probe_file}"
+            else:
+                note = f"PROBE | {ctx_label} | dir:{probe_dir} | file:{probe_file}"
 
             result = ScanResult(
                 url=url,
@@ -210,10 +223,18 @@ class ProbeRunner:
             if self.do_extract_secrets and sc < 400 and body:
                 secrets = extract_secrets(url, body)
                 if secrets:
+                    added: List[Dict[str, Any]] = []
                     with lock:
-                        self.all_secrets.extend(secrets)
-                    for s in secrets:
-                        tqdm.write(f"{red}    [{s['type']}] {s['value'][:120]}{rst}")
+                        existing_keys = {secret_dedup_key(ex) for ex in self.all_secrets}
+                        for s in secrets:
+                            sk = secret_dedup_key(s)
+                            if sk not in existing_keys:
+                                existing_keys.add(sk)
+                                self.all_secrets.append(s)
+                                added.append(s)
+                    for s in added:
+                        prev = s.get("redacted_value") or redact_secret(str(s.get("value", "")), str(s.get("classification", "")))
+                        tqdm.write(f"{red}    [{s['type']}] {prev[:120]} ({s.get('source_file', '')}:{s.get('line', 1)}){rst}")
 
         ex = ThreadPoolExecutor(max_workers=self.threads)
         try:
@@ -232,6 +253,6 @@ class ProbeRunner:
 
         tqdm.write(
             f"{cyn}  [PROBE] Done — {found} finding(s) across {dir_cnt} context"
-            f"{'y' if dir_cnt == 1 else 'ies'}.{rst}"
+            f"{'' if dir_cnt == 1 else 's'}.{rst}"
         )
         return found

@@ -2,6 +2,39 @@
 
 All notable changes to PathPlunderer are documented in this file.
 
+## [4.4.0] - 2026-12-30
+
+### Enhancements
+- **Automatic `robots.txt` & Comprehensive `*sitemap*` Crawling**:
+  - Automatically checks `robots.txt` and common `*sitemap*` paths (`sitemap.xml`, `sitemap_index.xml`, `sitemap-index.xml`, `sitemapindex.xml`, `sitemaps.xml`, `sitemap1.xml`, `sitemap.xml.gz`, `sitemap_index.xml.gz`, `sitemap-index.xml.gz`, `sitemap.txt`, `sitemap.html`, `sitemap`, `wp-sitemap.xml`, `post-sitemap.xml`, `page-sitemap.xml`, `news-sitemap.xml`, `sitemap/sitemap.xml`) across deduplicated origin base URL, originally supplied target URL, and post-redirect target base-directory URL when crawling is enabled, tagging findings `CRAWL | ROBOTS` / `CRAWL | SITEMAP`.
+  - Added `target_base_dir_url()` and `expand_discovery_url()` (with backwards-compatible `expand_robots_url()` wrapper) so relative/root-relative paths from **both** `robots.txt` and sitemaps (e.g. `/page`) resolve against origin root, originally supplied target URL, and base-directory URL without discarding subpaths or double-prefixing.
+  - Added explicit `max_sitemap_depth` (`--max-sitemap-depth`, default `5`) and capped gzip decompression (`zlib.error` safe) for recursive `<sitemapindex>` chains, plus support for namespaced XML & CDATA, RSS/Atom `<link>`, plain-text sitemaps, JSON sitemaps, HTML sitemaps, HTTP `Link: ...; rel="sitemap"`, and HTML `<link rel="sitemap">`.
+- **Consistent Default & Custom HTTP Status-Code Filtering**:
+  - Default display codes are `200-399,401,403,500-599` (all 2xx, all 3xx, 401, 403, all 5xx) with compact range formatting in CLI help and startup header.
+  - Custom `-s/--status-codes` filters now apply consistently to emitted findings in `dir` brute-forcing, `RecursiveCrawler` (while still internally following redirects and parsing `robots.txt`/sitemaps), and `ProbeRunner`.
+- **Secrets & Probe Enabled by Default**:
+  - Both probing and passive secrets detection are ON by default in `dir` mode, controlled via `--no-probe` and `--no-secrets` (removed legacy `--probe` / `--secrets` opt-in flags; updated `--thorough`).
+- **Curated Categorized `KNOWN_PATHS` & All-Directory Probing**:
+  - Reorganized probe entries into `KNOWN_PATHS_BY_CATEGORY` (`env_and_config`, `deployment_and_framework`, `source_control`, `backups_and_archives`, `api_and_schema`, `debug_and_diagnostics`, `app_metadata`), removed noisy/redundant entries (`/__webpack_hmr`, `/WebResource.axd`, `/_next/static`, `/static/`, `/license.txt`, `/phpMyAdmin`, `/static/js/main.js`, `/assets/js/app.js`, `/dist/bundle.js`, `/.dockerignore`, `/phpmyadmin`, `/pma`, `/manager`), and added high-signal config/exposure entries (`/.env.dev`, `/.env.development`, `/.env.staging`, `/env.js`, `/appsettings.Development.json`, `/service-account.json`, `/.netrc`, `/.hg/hgrc`, `/site.zip`, `/www.zip`, `/db.sqlite3`, `/config.json.bak`, `/web.config.bak`, `/index.php.bak`, `/tsconfig.json`, `/.well-known/assetlinks.json`, `/manifest.json`, etc.).
+  - Probes across all discovered/scanned/scheduled non-listing directories (with `DEFAULT_MAX_PROBE_DIRS = 100` cap, keeping `--crawl-path` isolated) and includes explicit `dir:` and `file:` tags in output notes.
+- **`--cw quick` Wordlist Preset Update**:
+  - Removed `small.txt` from `dir` mode's quick/recommended selection and added `--cw quick` preset loading a deduplicated combination of `raft-medium-directories.txt`, `raft-medium-files.txt`, and `raft-medium-words.txt` (preserving `--cw` with no argument as the interactive selector).
+- **Major Secrets Detection Engine (`pathplunderer/core/secrets.py`)**:
+  - Passive-only enriched findings with `type`, `value`, `redacted_value`, `url`, `source_file`, 1-based `line`, `detection_method`, `confidence`, and `classification` (redacted previews in console/diagnostic logs).
+  - Context-aware classification for Google API keys (`Google Gemini API Key`, `Google Maps API Key`, `Firebase Web API Key (Client Config)`, `Google API Key`), Google OAuth client secrets (`GOCSPX-...`), Firebase client configuration objects (`public_config`, `info` — distinguished from `Firebase Credential` / `Firebase Server Key`), encryption keys, encryption secrets, application secrets, salt values, private keys, and certificates.
+  - Reduced password and email false positives using context-aware assignment checks, placeholder/code-reference/prose filtering, Shannon entropy & character-class confidence scoring, and asset/CSS/placeholder-domain email filters.
+  - Added hardcoded AES key & IV correlation engine supporting obfuscated/minified CryptoJS (`n().enc.Utf8.parse(...)`, `n().AES.encrypt(..., { iv, mode: CBC, padding: Pkcs7 })`, `Base64.stringify`), inline literals, Node.js `createCipheriv`/`createDecipheriv`, Java `SecretKeySpec`/`IvParameterSpec`, Python `AES.new`, PHP `openssl_encrypt`/`openssl_decrypt`, and `AES/CBC/PKCS7Padding` context without flagging arbitrary 16/24/32-char strings.
+  - Added safe single-pass standard & URL-safe Base64 decoding inspection (`atob`, `Base64.parse`, `Buffer.from(..., "base64")`, `b64decode`, and bounded standalone literals) that preserves `encoded_value` and prevents recursive decoding loops.
+  - Replaced global secret deduplication with location-aware `(source_file, line, normalized_value)` deduplication across `run_secrets_pass`, `run_secrets_crawl`, `ProbeRunner`, and summary reporting so identical secrets on different lines or in different files are retained while exact same-file/same-line duplicates are suppressed.
+  - Fixed `run_secrets_crawl` scope leak to enforce `same_origin_only=True` by default and expanded scanned asset extensions.
+- **JavaScript, TypeScript, CSS, Source-Map & Optional Browser Resource Discovery (`asset_discovery.py`)**:
+  - Expanded crawler asset extraction to `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.map`, `.json`, and `.css`, covering `<script>`, `<link>`, inline scripts, CSS `@import`/`url(...)`, static ES `import`/`export`, CommonJS `require`, and dynamic `import()`.
+  - Added automatic Source Map v3 & indexed source-map discovery/parsing (`//# sourceMappingURL=...`, `SourceMap`/`X-SourceMap` headers, inline `data:application/json;...;base64,...` maps; disable via `--no-sourcemaps`), feeding `sourcesContent` into the existing secrets detection engine with original source file paths and line numbers, and recording `sources` paths without blindly probing unserved `.ts` files.
+  - Added opt-in `--browser-assets` resource enumeration using Playwright (when installed) or an isolated headless Chromium/Chrome/Edge instance via loopback CDP (strictly same-origin, zero new required dependencies).
+
+### Testing
+- Added `tests/test_v44_enhancements.py` covering Google/Gemini/Maps & Firebase classification, password false-positive reduction, obfuscated CryptoJS AES key/IV correlation, Base64 inspection, location-aware duplicate handling, `--cw quick`, `robots.txt`/sitemap multi-base resolution & recursion depth cap, status-code consistency across crawl/probe, categorized `KNOWN_PATHS`, JS/TS/CSS/source-map `sourcesContent` inspection, and graceful `--browser-assets` handling.
+
 ## [4.3.1] - 2026-12-18
 
 ### Enhancements & Packaging

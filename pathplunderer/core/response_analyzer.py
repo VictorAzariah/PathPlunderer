@@ -10,8 +10,9 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
-from ..constants import SECRET_PATTERNS, SENSITIVE_KEYWORDS, SENSITIVE_PATH_COMPONENTS
+from ..constants import SENSITIVE_KEYWORDS, SENSITIVE_PATH_COMPONENTS
 from ..output import Fore, Style, tqdm
+from .secrets import deduplicate_secrets, extract_secrets, redact_secret, secret_dedup_key
 from .url_utils import canonicalize_url, resolve_url
 
 
@@ -63,6 +64,23 @@ def lister(exts: Any) -> List[Any]:
     return items
 
 
+def format_status_codes(codes: Sequence[int]) -> str:
+    """Format HTTP status codes compactly using dash ranges (e.g. '200-399,401,403,500-599')."""
+    unique_sorted = sorted({int(code) for code in codes})
+    if not unique_sorted:
+        return "(none)"
+    parts: List[str] = []
+    start = end = unique_sorted[0]
+    for code in unique_sorted[1:]:
+        if code == end + 1:
+            end = code
+        else:
+            parts.append(f"{start}-{end}" if end > start else str(start))
+            start = end = code
+    parts.append(f"{start}-{end}" if end > start else str(start))
+    return ",".join(parts)
+
+
 def page_hash(content: bytes) -> str:
     """Compute MD5 digest of raw response bytes."""
     return hashlib.md5(content).hexdigest()
@@ -91,19 +109,7 @@ def looks_sensitive(url: str) -> Tuple[bool, str]:
     return False, ""
 
 
-def extract_secrets(url: str, body: str) -> List[Dict[str, str]]:
-    """Scan response body text for known secret patterns."""
-    found: List[Dict[str, str]] = []
-    for name, pattern in SECRET_PATTERNS.items():
-        try:
-            for match in re.finditer(pattern, body):
-                value = match.group(0)
-                if name == "Email Address" and ("example.com" in value or "test." in value):
-                    continue
-                found.append({"type": name, "value": value[:200], "url": url})
-        except re.error:
-            pass
-    return found
+# extract_secrets, secret_dedup_key, deduplicate_secrets, and redact_secret live in .secrets
 
 
 _WP_SEEN: Set[str] = set()

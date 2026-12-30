@@ -223,6 +223,11 @@ class RecursionManager:
         with self._lock:
             return list(self._scanned_keys.values())
 
+    def list_scheduled_urls(self) -> List[str]:
+        """Return display URLs of all directories scheduled (scanned or queued)."""
+        with self._lock:
+            return list(self._scheduled_keys.values())
+
     def has_pending(self) -> bool:
         """Return True if any candidates remain in queue."""
         with self._lock:

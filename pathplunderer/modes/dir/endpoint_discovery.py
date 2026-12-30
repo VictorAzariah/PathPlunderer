@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import gzip
+import html
+import io
 import json
 import random
 import re
 import sys
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from ...constants import BACKUP_EXTS, BYPASS_HEADERS, PARAM_WORDLIST_BUILTIN
-from ...core.response_analyzer import extract_secrets, looks_sensitive
-from ...core.url_utils import canonicalize_url, resolve_url, same_origin
+from ...core.response_analyzer import looks_sensitive
+from ...core.secrets import deduplicate_secrets, extract_secrets, redact_secret, secret_dedup_key
+from ...core.url_utils import canonicalize_url, resolve_url, same_origin, url_extension
 from ...output import Fore, ScanResult, Style, tqdm
+from .asset_discovery import is_sourcemap_url, parse_sourcemap_json
 from .interrupt import drain_futures_interruptible
 
 _HTML_ATTR_RE = re.compile(
@@ -37,10 +43,266 @@ _JS_IMPORT_RE = re.compile(
 )
 _ABS_PATH_LITERAL_RE = re.compile(r'["\'](/[a-zA-Z0-9_\-./?=&%]{2,250})["\']')
 _ROBOTS_DIRECTIVE_RE = re.compile(
-    r'^\s*(?:Allow|Disallow|Sitemap)\s*:\s*([^\s#]+)',
+    r'^\s*(Allow|Disallow|Sitemap)\s*:\s*([^\s#]+)',
     re.IGNORECASE | re.MULTILINE,
 )
-_SITEMAP_LOC_RE = re.compile(r'<loc>\s*([^<\s]+)\s*</loc>', re.IGNORECASE)
+_SITEMAP_BLOCK_RE = re.compile(
+    r'<(?:[a-z0-9_.-]+:)?sitemap\b[^>]*>.*?<(?:[a-z0-9_.-]+:)?loc\b[^>]*>\s*(?:<!\[CDATA\[(.*?)\]\]>|([^<\s]+))\s*</(?:[a-z0-9_.-]+:)?loc>.*?</(?:[a-z0-9_.-]+:)?sitemap>',
+    re.IGNORECASE | re.DOTALL,
+)
+_SITEMAP_LOC_RE = re.compile(
+    r'<(?:[a-z0-9_.-]+:)?loc\b[^>]*>\s*(?:<!\[CDATA\[(.*?)\]\]>|([^<\s]+))\s*</(?:[a-z0-9_.-]+:)?loc>',
+    re.IGNORECASE,
+)
+_SITEMAP_INDEX_RE = re.compile(r'<(?:[a-z0-9_.-]+:)?sitemapindex\b', re.IGNORECASE)
+_SITEMAP_ROOT_RE = re.compile(r'<(?:[a-z0-9_.-]+:)?(?:urlset|sitemapindex)\b', re.IGNORECASE)
+_RSS_LINK_RE = re.compile(
+    r'<(?:[a-z0-9_.-]+:)?link\b[^>]*>\s*(?:<!\[CDATA\[(.*?)\]\]>|([^<\s]+))\s*</(?:[a-z0-9_.-]+:)?link>',
+    re.IGNORECASE,
+)
+_HTML_LINK_TAG_RE = re.compile(r'<link\b[^>]*>', re.IGNORECASE)
+_HTML_LINK_REL_RE = re.compile(r'\brel\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))', re.IGNORECASE)
+_HTML_LINK_HREF_RE = re.compile(r'\bhref\s*=\s*(?:"([^"<>]+)"|\'([^\'<>]+)\'|([^\s>]+))', re.IGNORECASE)
+_LINK_HEADER_SITEMAP_RE = re.compile(
+    r'<([^>]+)>\s*;[^,]*\brel\s*=\s*"?[^">]*\bsitemap\b[^">]*"?',
+    re.IGNORECASE,
+)
+_FULL_URL_RE = re.compile(r'https?://[^\s"\'<>\\]+', re.IGNORECASE)
+_MAX_GZIP_SITEMAP_BYTES = 5 * 1024 * 1024
+
+
+def is_sitemap_url(url: str) -> bool:
+    """Return True if the URL path or query contains 'sitemap' (case-insensitive)."""
+    parsed = urlparse(url or "")
+    return "sitemap" in (parsed.path or "").lower() or "sitemap" in (parsed.query or "").lower()
+
+
+def is_gzip_sitemap_url(url: str) -> bool:
+    """Return True if URL looks like a gzip-compressed sitemap (e.g. sitemap.xml.gz)."""
+    return is_sitemap_url(url) and (urlparse(url or "").path or "").lower().endswith(".gz")
+
+
+def decompress_gzip_sitemap(data: bytes, max_bytes: int = _MAX_GZIP_SITEMAP_BYTES) -> str:
+    """Safely decompress a gzipped sitemap payload with an output size cap."""
+    if not data:
+        return ""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+            raw = gz.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raw = raw[:max_bytes]
+        return raw.decode("utf-8", errors="replace")
+    except (OSError, EOFError, ValueError, zlib.error):
+        return ""
+
+
+def is_robots_response(url: str, body: str, content_type: str = "") -> bool:
+    """Return True if URL, Content-Type, or body indicates a robots.txt document."""
+    if not body:
+        return False
+    ct_low = (content_type or "").lower()
+    path_low = urlparse(url).path.lower()
+    body_low = body.lower()
+    return path_low.endswith("/robots.txt") or (
+        "text/plain" in ct_low and ("user-agent:" in body_low or "disallow:" in body_low)
+    )
+
+
+def is_sitemap_response(url: str, body: str, content_type: str = "") -> bool:
+    """Return True if URL, Content-Type, or body indicates any kind of sitemap."""
+    if not body:
+        return False
+    ct_low = (content_type or "").lower()
+    path_low = urlparse(url).path.lower()
+    head = body[:2048]
+    head_low = head.lower()
+    return (
+        is_sitemap_url(url)
+        or path_low.endswith(".xml")
+        or "xml" in ct_low
+        or bool(_SITEMAP_ROOT_RE.search(head))
+        or ("<sitemap" in head_low and "<loc" in head_low and "<html" not in head_low)
+    )
+
+
+def extract_link_header_sitemaps(
+    base_url: str,
+    link_header: str,
+    same_origin_only: bool = True,
+) -> List[Tuple[str, str]]:
+    """Extract (resolved_url, raw_ref) sitemap links from an HTTP Link header."""
+    if not link_header:
+        return []
+    seen: Set[str] = set()
+    refs: List[Tuple[str, str]] = []
+    for m in _LINK_HEADER_SITEMAP_RE.finditer(link_header):
+        raw_val = html.unescape((m.group(1) or "").strip())
+        if not raw_val:
+            continue
+        resolved = resolve_url(base_url, raw_val)
+        if not resolved or (same_origin_only and not same_origin(resolved, base_url)):
+            continue
+        key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+        if key not in seen:
+            seen.add(key)
+            refs.append((resolved, raw_val))
+    return refs
+
+
+def extract_html_sitemap_links(
+    base_url: str,
+    body: str,
+    same_origin_only: bool = True,
+) -> List[Tuple[str, str]]:
+    """Extract (resolved_url, raw_ref) from HTML <link rel='sitemap' href='...'> tags."""
+    if not body or "<link" not in body.lower():
+        return []
+    seen: Set[str] = set()
+    refs: List[Tuple[str, str]] = []
+    for tag_m in _HTML_LINK_TAG_RE.finditer(body):
+        tag = tag_m.group(0)
+        rel_m = _HTML_LINK_REL_RE.search(tag)
+        if not rel_m:
+            continue
+        rel_val = (rel_m.group(1) or rel_m.group(2) or rel_m.group(3) or "").lower()
+        if "sitemap" not in rel_val.split():
+            continue
+        href_m = _HTML_LINK_HREF_RE.search(tag)
+        if not href_m:
+            continue
+        raw_val = html.unescape((href_m.group(1) or href_m.group(2) or href_m.group(3) or "").strip())
+        if not raw_val:
+            continue
+        resolved = resolve_url(base_url, raw_val)
+        if not resolved or (same_origin_only and not same_origin(resolved, base_url)):
+            continue
+        key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+        if key not in seen:
+            seen.add(key)
+            refs.append((resolved, raw_val))
+    return refs
+
+
+def extract_robots_references(
+    base_url: str,
+    body: str,
+    same_origin_only: bool = True,
+) -> List[Tuple[str, str, str]]:
+    """Extract (resolved_url, raw_ref, directive) tuples from a robots.txt body.
+
+    ``directive`` is lowercased: ``"allow"``, ``"disallow"``, or ``"sitemap"``.
+    Strips wildcard suffixes and trailing ``$`` anchors from Allow/Disallow rules.
+    """
+    if not body:
+        return []
+
+    seen: Dict[str, int] = {}
+    refs: List[Tuple[str, str, str]] = []
+    for m in _ROBOTS_DIRECTIVE_RE.finditer(body):
+        directive = m.group(1).lower()
+        val = m.group(2).strip()
+        if directive in ("allow", "disallow"):
+            if "*" in val:
+                val = val.split("*", 1)[0]
+            val = val.rstrip("$")
+            if not val or val == "/":
+                continue
+        if not val:
+            continue
+        resolved = resolve_url(base_url, val)
+        if not resolved:
+            continue
+        if same_origin_only and not same_origin(resolved, base_url):
+            continue
+        key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+        if key in seen:
+            idx = seen[key]
+            # Preserve sitemap classification if the same URL also appears in Sitemap:
+            if directive == "sitemap" and refs[idx][2] != "sitemap":
+                refs[idx] = (resolved, val, directive)
+            continue
+        seen[key] = len(refs)
+        refs.append((resolved, val, directive))
+    return refs
+
+
+def extract_sitemap_references(
+    base_url: str,
+    body: str,
+    same_origin_only: bool = True,
+    content_type: str = "",
+) -> List[Tuple[str, str, bool]]:
+    """Extract (resolved_url, raw_ref, is_child_sitemap) tuples from XML, RSS/Atom, text, or JSON sitemaps."""
+    if not body:
+        return []
+
+    head = body[:2048]
+    head_low = head.lower()
+    ct_low = (content_type or "").lower()
+    path_low = urlparse(base_url).path.lower()
+    is_sitemap_index = bool(_SITEMAP_INDEX_RE.search(head))
+    seen: Dict[str, int] = {}
+    refs: List[Tuple[str, str, bool]] = []
+
+    def _add(raw_val: str, is_child: bool = False) -> None:
+        cleaned = html.unescape((raw_val or "").strip())
+        if not cleaned:
+            return
+        resolved = resolve_url(base_url, cleaned)
+        if not resolved:
+            return
+        if same_origin_only and not same_origin(resolved, base_url):
+            return
+        eff_child = bool(is_child or is_sitemap_url(resolved))
+        key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+        if key in seen:
+            idx = seen[key]
+            if eff_child and not refs[idx][2]:
+                refs[idx] = (resolved, cleaned, True)
+            return
+        seen[key] = len(refs)
+        refs.append((resolved, cleaned, eff_child))
+
+    # 1. XML sitemap indexes (<sitemap><loc>...</loc></sitemap>) & generic <loc> (supports namespaces & CDATA)
+    for m in _SITEMAP_BLOCK_RE.finditer(body):
+        _add(m.group(1) or m.group(2) or "", True)
+    for m in _SITEMAP_LOC_RE.finditer(body):
+        _add(m.group(1) or m.group(2) or "", is_sitemap_index)
+
+    # 2. RSS / Atom XML feeds used as sitemaps (<link>https://...</link>)
+    if path_low.endswith(".xml") or "xml" in ct_low or "<rss" in head_low or "<feed" in head_low:
+        for m in _RSS_LINK_RE.finditer(body):
+            _add(m.group(1) or m.group(2) or "", False)
+
+    # 3. JSON sitemaps (e.g. sitemap.json or application/json with 'sitemap' in URL)
+    if is_sitemap_url(base_url) and ("json" in ct_low or path_low.endswith(".json") or head.lstrip().startswith(("{", "["))):
+        for m in _FULL_URL_RE.finditer(body):
+            _add(m.group(0), False)
+        for m in _ABS_PATH_LITERAL_RE.finditer(body):
+            _add(m.group(1), False)
+
+    # 4. Plain-text sitemaps (one URL or /path per line)
+    looks_html = "<html" in head_low or "<!doctype html" in head_low or "<a " in head_low
+    looks_xml = "<urlset" in head_low or "<sitemapindex" in head_low or "<loc" in head_low
+    if (
+        is_sitemap_url(base_url)
+        and not looks_html
+        and not looks_xml
+        and not is_robots_response(base_url, body, content_type=content_type)
+        and (
+            "text/plain" in ct_low
+            or path_low.endswith(".txt")
+            or "<" not in head
+        )
+    ):
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or any(ch.isspace() for ch in stripped):
+                continue
+            if stripped.startswith(("http://", "https://", "//", "/")):
+                _add(stripped, False)
+
+    return refs
 
 
 def extract_link_references(
@@ -76,25 +338,30 @@ def extract_link_references(
             seen.add(key)
             refs.append((resolved, cleaned))
 
-    ct_low = (content_type or "").lower()
-    path_low = urlparse(base_url).path.lower()
-
     # 1. robots.txt directives
-    if path_low.endswith("/robots.txt") or (
-        "text/plain" in ct_low and ("user-agent:" in body.lower() or "disallow:" in body.lower())
-    ):
-        for m in _ROBOTS_DIRECTIVE_RE.finditer(body):
-            val = m.group(1).strip()
-            # Strip wildcard suffix for cleaner path probing while keeping valid prefix
-            if "*" in val:
-                val = val.split("*", 1)[0]
-            if val and val != "/":
-                _add(val)
+    if is_robots_response(base_url, body, content_type=content_type):
+        for resolved, raw_val, _directive in extract_robots_references(
+            base_url,
+            body,
+            same_origin_only=same_origin_only,
+        ):
+            key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+            if key not in seen:
+                seen.add(key)
+                refs.append((resolved, raw_val))
 
-    # 2. XML sitemap <loc> entries
-    if path_low.endswith(".xml") or "xml" in ct_low or "<urlset" in body[:512].lower() or "<sitemapindex" in body[:512].lower():
-        for m in _SITEMAP_LOC_RE.finditer(body):
-            _add(m.group(1))
+    # 2. XML / text / JSON sitemap entries
+    if is_sitemap_response(base_url, body, content_type=content_type):
+        for resolved, raw_val, _is_child in extract_sitemap_references(
+            base_url,
+            body,
+            same_origin_only=same_origin_only,
+            content_type=content_type,
+        ):
+            key = canonicalize_url(resolved, case_sensitive=True, trailing_slash="preserve", keep_query=True)
+            if key not in seen:
+                seen.add(key)
+                refs.append((resolved, raw_val))
 
     # 3. HTML attributes (href, src, action, iframe src, script src, data-*, etc.)
     for m in _HTML_ATTR_RE.finditer(body):
@@ -718,6 +985,28 @@ def mine_params(
     return total_found
 
 
+def _format_secret_console(s: Dict[str, Any]) -> str:
+    """Format a secret finding safely for console/log output without exposing raw credentials."""
+    s_type = str(s.get("type") or "Secret")
+    cls = str(s.get("classification") or "")
+    conf = str(s.get("confidence") or "")
+    method = str(s.get("detection_method") or "")
+    preview = str(s.get("redacted_value") or redact_secret(str(s.get("value") or ""), cls))
+    tags = [t for t in (conf, cls, method) if t]
+    tag_str = f" ({', '.join(tags)})" if tags else ""
+    return f"[{s_type}]{tag_str} {preview[:140]}"
+
+
+def _format_secret_location(s: Dict[str, Any]) -> str:
+    src_file = str(s.get("source_file") or "")
+    line_no = s.get("line")
+    url = str(s.get("url") or "")
+    loc = f"{src_file}:{line_no}" if (src_file and line_no) else (src_file or url)
+    if url and url != loc:
+        return f"{loc}  ({url})"
+    return loc
+
+
 def run_secrets_pass(
     *,
     pending_secret_urls: List[Tuple[str, str]],
@@ -728,7 +1017,7 @@ def run_secrets_pass(
     cancel_event: Optional[threading.Event] = None,
     interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
-    """Scan buffered responses for leaked secret patterns."""
+    """Scan buffered responses for leaked secret patterns using location-aware deduplication."""
     if not pending_secret_urls:
         return 0
     cyn = "" if no_color else Fore.CYAN
@@ -739,30 +1028,45 @@ def run_secrets_pass(
 
     tqdm.write(f"{cyn}\n  [SECRETS] Scanning {len(pending_secret_urls)} responses...{rst}")
     found_count = 0
-    seen = {s["type"] + "|" + s["value"][:80] for s in all_secrets}
+    existing_dedup = deduplicate_secrets(all_secrets)
+    all_secrets[:] = existing_dedup
+    seen = {secret_dedup_key(s) for s in all_secrets}
 
     for url, body in pending_secret_urls:
         if interrupt_poll:
             interrupt_poll()
         if stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
             break
-        for s in extract_secrets(url, body):
-            key = s["type"] + "|" + s["value"][:80]
+        src_file_hint = url.split(" -> ", 1)[1].strip() if " -> " in url else None
+        for s in extract_secrets(url, body, source_file=src_file_hint):
+            key = secret_dedup_key(s)
             if key in seen:
                 continue
             seen.add(key)
             all_secrets.append(s)
-            tqdm.write(f"{red}  [SECRET] [{s['type']}] {s['value'][:120]}{rst}")
-            tqdm.write(f"{yel}    URL: {url}{rst}")
+            header_line = _format_secret_console(s)
+            loc_line = _format_secret_location(s)
+            tqdm.write(f"{red}  [SECRET] {header_line}{rst}")
+            tqdm.write(f"{yel}    Source: {loc_line}{rst}")
+            if s.get("decoded_preview"):
+                tqdm.write(f"{yel}    Decoded match: {s['decoded_preview'][:120]}{rst}")
             if on_log:
-                on_log(f"[SECRET] [{s['type']}] {s['value']} @ {url}")
+                on_log(f"[SECRET] {header_line} @ {loc_line}")
             found_count += 1
 
     if found_count == 0:
         tqdm.write(f"{grn}  [SECRETS] No new secrets found.{rst}")
     else:
-        tqdm.write(f"{red}  [SECRETS] {found_count} new unique secret(s) found!{rst}")
+        tqdm.write(f"{red}  [SECRETS] {found_count} new secret finding(s) reported!{rst}")
     return found_count
+
+
+_SECRET_CRAWL_EXTS = frozenset({
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".map",
+    ".json", ".jsonc", ".json5", ".css",
+    ".env", ".config", ".yaml", ".yml", ".xml", ".toml",
+    ".ini", ".cfg", ".conf", ".properties", ".html", ".htm", ".txt",
+})
 
 
 def run_secrets_crawl(
@@ -773,12 +1077,23 @@ def run_secrets_crawl(
     threads: int,
     no_color: bool,
     stop_event: threading.Event,
+    cached_bodies: Optional[Dict[str, str]] = None,
+    registry: Any = None,
+    same_origin_only: bool = True,
     cancel_event: Optional[threading.Event] = None,
     pause_event: Optional[threading.Event] = None,
     interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
-    """Deep-crawl discovered URLs and linked JS/config files for additional secrets."""
-    interesting = [r for r in results if 0 < r.status < 400 and "BYPASS" not in r.note]
+    """Deep-crawl discovered same-origin URLs and linked JS/TS/CSS/map/config files for secrets."""
+    interesting = [
+        r
+        for r in results
+        if 0 < r.status < 400
+        and "BYPASS" not in r.note
+        and "LIST-DIR" not in r.note
+        and "DIR-LISTING" not in r.note
+        and r.discovery_source not in ("dir_listing", "dir_listing_parse")
+    ]
     if not interesting:
         return 0
 
@@ -790,9 +1105,16 @@ def run_secrets_crawl(
 
     tqdm.write(f"{cyn}\n  [SECRETS-CRAWL] Deep-crawling {len(interesting)} found URLs...{rst}")
     found_count = 0
-    seen_keys = {s["type"] + "|" + s["value"][:80] for s in all_secrets}
+    all_secrets[:] = deduplicate_secrets(all_secrets)
+    seen_keys = {secret_dedup_key(s) for s in all_secrets}
     lock = threading.Lock()
     visited_links: Set[str] = set()
+    body_cache: Dict[str, str] = {}
+    if cached_bodies:
+        for u, body in cached_bodies.items():
+            ck = registry.endpoint_key(u) if registry is not None else u
+            if ck not in body_cache and body:
+                body_cache[ck] = body
 
     def _aborted() -> bool:
         return stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
@@ -805,44 +1127,72 @@ def run_secrets_crawl(
             return True
         return False
 
-    def _crawl_and_scan(result: ScanResult) -> None:
+    def _cache_key(u: str) -> str:
+        return registry.endpoint_key(u) if registry is not None else u
+
+    def _record_secrets(source_url: str, body: str, label: str, source_file_hint: Optional[str] = None) -> None:
         nonlocal found_count
-        if not _wait_resumed():
+        if not body:
             return
-        resp = request_fn("GET", result.url)
-        if resp is None or resp.status_code >= 400 or _aborted():
-            return
-        links = extract_links(result.url, resp.text, same_origin_only=False)
-        for s in extract_secrets(result.url, resp.text):
-            key = s["type"] + "|" + s["value"][:80]
+        for s in extract_secrets(source_url, body, source_file=source_file_hint):
+            key = secret_dedup_key(s)
             with lock:
                 if key not in seen_keys:
                     seen_keys.add(key)
                     all_secrets.append(s)
                     found_count += 1
-                    tqdm.write(f"{red}  [SECRET-CRAWL] [{s['type']}] {s['value'][:120]}{rst}")
-                    tqdm.write(f"{yel}    URL: {result.url}{rst}")
+                    tqdm.write(f"{red}  [SECRET-CRAWL] {_format_secret_console(s)}{rst}")
+                    tqdm.write(f"{yel}    {label}: {_format_secret_location(s)}{rst}")
+
+    def _scan_body_and_maps(source_url: str, body: str, label: str) -> None:
+        if is_sourcemap_url(source_url):
+            sm = parse_sourcemap_json(source_url, body)
+            if sm is not None:
+                for orig_path, orig_content in sm.sources_content:
+                    _record_secrets(f"{source_url} -> {orig_path}", orig_content, "SourceMap", source_file_hint=orig_path)
+                return
+        _record_secrets(source_url, body, label)
+
+    def _crawl_and_scan(result: ScanResult) -> None:
+        if not _wait_resumed():
+            return
+        ck = _cache_key(result.url)
+        body = body_cache.get(ck)
+        if body is None:
+            if registry is not None and not registry.try_claim_request(result.url):
+                return
+            resp = request_fn("GET", result.url)
+            if resp is None or resp.status_code >= 400 or _aborted():
+                return
+            body = getattr(resp, "text", "") or ""
+            with lock:
+                body_cache[ck] = body
+
+        links = extract_links(result.url, body, same_origin_only=same_origin_only)
+        _scan_body_and_maps(result.url, body, "URL")
 
         for link in links:
             if not _wait_resumed():
                 break
-            path_part = urlparse(link).path.lower()
-            if any(path_part.endswith(ext) for ext in (".js", ".json", ".env", ".config", ".yaml", ".yml", ".xml", ".ts")):
+            if same_origin_only and not same_origin(link, result.url):
+                continue
+            if url_extension(link) in _SECRET_CRAWL_EXTS:
+                lk = _cache_key(link)
                 with lock:
-                    if link in visited_links:
+                    if lk in visited_links:
                         continue
-                    visited_links.add(link)
-                r2 = request_fn("GET", link)
-                if r2 and r2.status_code < 400:
-                    for s in extract_secrets(link, r2.text):
-                        key = s["type"] + "|" + s["value"][:80]
-                        with lock:
-                            if key not in seen_keys:
-                                seen_keys.add(key)
-                                all_secrets.append(s)
-                                found_count += 1
-                                tqdm.write(f"{red}  [SECRET-CRAWL] [{s['type']}] {s['value'][:120]}{rst}")
-                                tqdm.write(f"{yel}    Found at: {link}{rst}")
+                    visited_links.add(lk)
+                lbody = body_cache.get(lk)
+                if lbody is None:
+                    if registry is not None and not registry.try_claim_request(link):
+                        continue
+                    r2 = request_fn("GET", link)
+                    if r2 is None or r2.status_code >= 400:
+                        continue
+                    lbody = getattr(r2, "text", "") or ""
+                    with lock:
+                        body_cache[lk] = lbody
+                _scan_body_and_maps(link, lbody, "Found at")
 
     ex = ThreadPoolExecutor(max_workers=max(1, min(threads, 20)))
     try:
@@ -860,7 +1210,7 @@ def run_secrets_crawl(
             ex.shutdown(wait=False)
 
     if found_count:
-        tqdm.write(f"{red}  [SECRETS-CRAWL] {found_count} additional secrets found!{rst}")
+        tqdm.write(f"{red}  [SECRETS-CRAWL] {found_count} additional secret finding(s)!{rst}")
     else:
         tqdm.write(f"{grn}  [SECRETS-CRAWL] No additional secrets found.{rst}")
     return found_count

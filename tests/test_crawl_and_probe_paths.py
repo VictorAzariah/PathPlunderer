@@ -61,3 +61,48 @@ def test_crawl_path_and_probe_path_independence(make_server, tmp_path):
     assert srv.count_requests("/secure/.env") == 0
     assert "/admin/dashboard.html" not in found_paths
     assert "/secure/.env" not in found_paths
+
+
+def test_probe_runs_in_all_discovered_directories(make_server, tmp_path):
+    routes = {
+        "/app/": (
+            200,
+            {"Content-Type": "text/html"},
+            b'<html><a href="crawled_dir/page.html">c</a><a href="images/logo.txt">img</a></html>',
+        ),
+        "/app/crawled_dir/page.html": (200, {}, b"crawled"),
+        "/app/images/logo.txt": (200, {}, b"logo"),
+        "/app/word_dir": (301, {"Location": "/app/word_dir/"}, b""),
+        "/app/word_dir/": (200, {}, b"word-dir"),
+        "/robots.txt": (200, {"Content-Type": "text/plain"}, b"Disallow: /robots_dir/info.html\n"),
+        "/robots_dir/info.html": (200, {}, b"robots-info"),
+        # Sensitive files placed in EVERY directory type
+        "/.env": (200, {}, b"ROOT=1"),
+        "/app/.env": (200, {}, b"APP=1"),
+        "/app/word_dir/.env": (200, {}, b"WORD=1"),
+        "/app/crawled_dir/.env": (200, {}, b"CRAWLED=1"),
+        "/app/images/.env": (200, {}, b"IMAGES=1"),
+        "/robots_dir/.env": (200, {}, b"ROBOTS=1"),
+    }
+    srv = make_server(lambda m, p, h, b: routes.get(p, (404, {}, b"")))
+    wl = tmp_path / "w.txt"
+    wl.write_text("word_dir\n", encoding="utf-8")
+
+    # Probe is ON by default (no probe=True passed!)
+    scanner = PathPlunderer(
+        url=f"{srv.base_url}/app/",
+        wordfile=str(wl),
+        threads=4,
+        quiet=True,
+        no_progress=True,
+        no_color=True,
+    )
+    results = scanner.checkAndRun()
+    found_paths = {urlparse(r.url).path for r in results}
+
+    assert "/.env" in found_paths
+    assert "/app/.env" in found_paths
+    assert "/app/word_dir/.env" in found_paths
+    assert "/app/crawled_dir/.env" in found_paths
+    assert "/app/images/.env" in found_paths
+    assert "/robots_dir/.env" in found_paths

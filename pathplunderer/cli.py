@@ -15,6 +15,7 @@ from .constants import (
     DEFAULT_DEPTH,
     DEFAULT_MAX_CRAWL_PAGES,
     DEFAULT_MAX_CRAWL_REQUESTS,
+    DEFAULT_MAX_SITEMAP_DEPTH,
     DEFAULT_RESP_LIMIT,
     DEFAULT_RETRY,
     DEFAULT_STATUS_CODES,
@@ -75,7 +76,7 @@ def _build_dir_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("Wordlist")
     g.add_argument("-w", "--wordlist", metavar="FILE", dest="wordfile", default=None, help="Wordlist path  (- = STDIN, ? = interactive chooser; default: common.txt)")
-    g.add_argument("--cw", "--choose-wordlist", action="store_true", dest="choose_wordlist", default=False, help="Launch interactive CLI wordlist selector (loxs-style path/menu)")
+    g.add_argument("--cw", "--choose-wordlist", nargs="?", const="__interactive__", default=None, metavar="PRESET", dest="choose_wordlist", help="Interactive wordlist selector, or '--cw quick' for deduplicated RAFT-medium wordlists (excludes small.txt)")
     g.add_argument("--list-wordlists", "--wordlists", action="store_true", dest="list_wordlists", default=False, help="List all bundled wordlists and exit")
     g.add_argument("--wo", "--wordlist-offset", metavar="N", dest="wordlist_offset", type=int, default=0, help="Skip first N words  (resume)")
     g.add_argument("-p", "--pattern", metavar="FILE", dest="pattern_file", help="Pattern file for {PATTERN} substitution")
@@ -118,7 +119,7 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--auto-throttle", action="store_true", dest="auto_throttle", default=False, help="Auto-halve threads when sustained error rate exceeds 80 percent")
 
     g = p.add_argument_group("Status Codes")
-    g.add_argument("-s", "--status-codes", metavar="CODES", dest="codes", type=lister, default=DEFAULT_STATUS_CODES, help="Allow-list codes  (default: 200,204,301,302,307,401,403)")
+    g.add_argument("-s", "--status-codes", metavar="CODES", dest="codes", type=lister, default=DEFAULT_STATUS_CODES, help="Allow-list codes  (default: 200-399,401,403,500-599)")
     g.add_argument("-b", "--status-blacklist", metavar="CODES", dest="blacklist_codes", type=lister, default=DEFAULT_BLACKLIST, help="Deny-list codes   (default: 404)")
 
     g = p.add_argument_group("Scan Control & Crawl Contexts")
@@ -130,6 +131,9 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--force", action="store_true", dest="force", default=False, help="Scan even when wildcard response detected")
     g.add_argument("--no-redirect", action="store_true", dest="no_redirect", default=False, help="Use the provided URL as-is — ignore any redirect the server returns during calibration")
     g.add_argument("--no-crawl", action="store_false", dest="crawl", default=True, help="Disable auto-crawl of discovered pages  (crawl is ON by default)")
+    g.add_argument("--no-sourcemaps", action="store_false", dest="enable_sourcemaps", default=True, help="Disable source-map (.map / sourceMappingURL) discovery and inspection  (ON by default)")
+    g.add_argument("--browser-assets", action="store_true", dest="browser_assets", default=False, help="Enumerate runtime-loaded JS/CSS/JSON/map resources via Playwright or local headless Chromium/Edge CDP (same-origin)")
+    g.add_argument("--max-sitemap-depth", metavar="N", dest="max_sitemap_depth", type=int, default=DEFAULT_MAX_SITEMAP_DEPTH, help=f"Max recursive sitemap-index depth  (default: {DEFAULT_MAX_SITEMAP_DEPTH})")
     g.add_argument("--crawl-path", metavar="PATH", dest="crawl_paths", action="append", default=[], help="Additional path context for endpoints discovered through crawling. Can be specified multiple times (preserves original source-page context).")
     g.add_argument("--max-crawl-pages", metavar="N", dest="max_crawl_pages", type=int, default=DEFAULT_MAX_CRAWL_PAGES, help=f"Max pages processed per crawl phase  (default: {DEFAULT_MAX_CRAWL_PAGES})")
     g.add_argument("--max-crawl-requests", metavar="N", dest="max_crawl_requests", type=int, default=DEFAULT_MAX_CRAWL_REQUESTS, help=f"Max HTTP requests per crawl phase  (default: {DEFAULT_MAX_CRAWL_REQUESTS})")
@@ -164,16 +168,16 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--wayback-filter-status", metavar="CODES", dest="wayback_filter_status", type=lister, default=None, help="Only show Wayback results with these status codes  e.g. 200,301,403")
 
     g = p.add_argument_group("Probe & Secret Extraction")
-    g.add_argument("--probe", action="store_true", dest="probe", default=False, help="Probe ~130 well-known sensitive paths: .git .env .htpasswd admin panels swagger actuator backups")
-    g.add_argument("--probe-path", metavar="PATH", dest="probe_paths", action="append", default=[], help="Additional path context for endpoints discovered through probing. Can be specified multiple times (auto-enables probing; preserves target context).")
+    g.add_argument("--no-probe", action="store_false", dest="probe", default=True, help="Disable probing well-known sensitive files across discovered directories  (probe is ON by default)")
+    g.add_argument("--probe-path", metavar="PATH", dest="probe_paths", action="append", default=[], help="Additional path context for endpoints discovered through probing. Can be specified multiple times (preserves target context).")
     g.add_argument("--list-dir", action="store_true", dest="list_dir", default=False, help="Enumerate and HEAD-check every file inside open directory listings found during scan")
     g.add_argument("--param-mine", action="store_true", dest="param_mine", default=False, help="Mine hidden GET/POST/header parameters on discovered pages (param-miner methodology)")
-    g.add_argument("--secrets", action="store_true", dest="extract_secrets", default=False, help="Scan every response body for leaked credentials: AWS keys JWTs API tokens private keys .env dumps")
+    g.add_argument("--no-secrets", action="store_false", dest="extract_secrets", default=True, help="Disable response-body secret/credential extraction  (secrets is ON by default)")
     g.add_argument("--wp-detect", action="store_true", dest="wp_detect", default=False, help="Detect WordPress theme/plugin names and versions from HTML during crawl")
 
     g = p.add_argument_group("Composite Shortcuts")
     g.add_argument("--smart", action="store_true", default=False, help="Enable: --collect-words + --discover-backup")
-    g.add_argument("--thorough", action="store_true", default=False, help="Enable: --smart + --collect-extensions + --probe + --param-mine + --secrets")
+    g.add_argument("--thorough", action="store_true", default=False, help="Enable: --smart + --collect-extensions + --param-mine  (probe & secrets are ON by default)")
 
     g = p.add_argument_group("Output & Checkpoints")
     g.add_argument("-o", "--output", metavar="FILE", dest="logfile", default=None, help="Write results to this file")
@@ -505,7 +509,11 @@ def _print_root_help(no_color: bool = False) -> None:
         col_prefix = "" if no_color else (color + Style.BRIGHT)
         tqdm.write(f"    {col_prefix}{name:<12}{rst}  {desc}")
     tqdm.write("")
-    tqdm.write(f"{cyn_b}  NEW DIRECTORY & CRAWL CONTEXT OPTIONS (v{VERSION}){rst}")
+    tqdm.write(f"{cyn_b}  HIGHLIGHTS & CONTEXT OPTIONS (v{VERSION}){rst}")
+    tqdm.write("    --cw quick               Load deduplicated RAFT-medium wordlists (excludes small.txt)")
+    tqdm.write("    --no-probe / --no-secrets  Disable default-ON probing or passive secrets extraction")
+    tqdm.write("    --no-sourcemaps          Disable default-ON .map source-map discovery & inspection")
+    tqdm.write("    --browser-assets         Enumerate runtime-loaded assets via Playwright / headless CDP")
     tqdm.write("    --crawl-path PATH        Additional path context for crawl-discovered endpoints (repeatable)")
     tqdm.write("    --probe-path PATH        Additional path context for probe-discovered endpoints (repeatable)")
     tqdm.write("    --case-sensitive-paths   Treat paths with different casing as distinct")
@@ -516,7 +524,9 @@ def _print_root_help(no_color: bool = False) -> None:
         ("dir", "-u https://example.com/app/ --crawl-path /secure --crawl-path /portal"),
         ("dir", "-u https://example.com --probe-path /admin --probe-path /internal"),
         ("dir", "-u https://example.com --crawl-path /secure --probe-path /admin --case-sensitive-paths"),
-        ("dir", "-u https://target.com -w common.txt --probe --secrets"),
+        ("dir", "-u https://target.com --cw quick"),
+        ("dir", "-u https://target.com --browser-assets"),
+        ("dir", "-u https://target.com -w common.txt --no-probe --no-secrets --no-sourcemaps"),
         ("dir", "-u https://target.com -w common.txt --param-mine"),
         ("dir", "-u https://target.com -w common.txt --bypass-403 --wayback"),
         ("subdomain", "--domain target.com -w subdomains.txt --resolver 8.8.8.8"),
@@ -611,7 +621,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         allow_if_missing_tty: bool = False,
         allow_empty_default: bool = True,
     ) -> Optional[str]:
-        want_choose = bool(getattr(args, "choose_wordlist", False)) or (current_val == "?")
+        want_choose = bool(getattr(args, "choose_wordlist", None) == "__interactive__" or getattr(args, "choose_wordlist", False) is True) or (current_val == "?")
         if not want_choose and current_val is None and allow_if_missing_tty and sys.stdin.isatty():
             want_choose = True
         if want_choose:
@@ -637,6 +647,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             validate_positive_int("--threads", args.threads)
             validate_positive_int("--timeout", args.timeout)
             validate_non_negative_int("--depth", args.depth)
+            validate_positive_int("--max-sitemap-depth", args.max_sitemap_depth)
             validate_non_negative_int("--wordlist-offset", args.wordlist_offset)
             validate_non_negative_float("--delay", args.delay)
             validate_non_negative_float("--rate-limit", args.rate_limit)
@@ -648,8 +659,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             if args.thorough:
                 args.smart = True
                 args.collect_extensions = True
-                args.extract_secrets = True
-                args.probe = True
                 args.param_mine = True
             if args.smart:
                 args.collect_words = True
@@ -680,14 +689,23 @@ def main(argv: Optional[List[str]] = None) -> None:
             elif not args.url:
                 mode_parser.error("-u/--url is required")
 
-            if not (args.bypass_only or args.wayback_only):
+            quick_preset = False
+            cw_val = getattr(args, "choose_wordlist", None)
+            if isinstance(cw_val, str) and cw_val != "__interactive__":
+                if cw_val.strip().lower() == "quick":
+                    quick_preset = True
+                    args.choose_wordlist = None
+                else:
+                    mode_parser.error(f"Unknown --cw preset '{cw_val}'. Valid preset: quick (or omit for interactive menu)")
+
+            if not (args.bypass_only or args.wayback_only or quick_preset):
                 args.wordfile = _pick_wordlist_if_requested(
                     "dir",
                     args.wordfile,
                     allow_if_missing_tty=False,
                     allow_empty_default=True,
                 )
-            elif args.wordfile is None:
+            elif args.wordfile is None and not quick_preset:
                 args.wordfile = os.devnull
 
             if args.wordfile and args.wordfile != "-":
@@ -776,6 +794,10 @@ def main(argv: Optional[List[str]] = None) -> None:
                 debug_recursion=args.debug_recursion,
                 max_crawl_pages=args.max_crawl_pages,
                 max_crawl_requests=args.max_crawl_requests,
+                max_sitemap_depth=args.max_sitemap_depth,
+                enable_sourcemaps=args.enable_sourcemaps,
+                browser_assets=args.browser_assets,
+                quick_wordlist=quick_preset,
                 output_jsonl=args.output_jsonl,
                 output_csv=args.output_csv,
                 save_state_file=args.save_state_file,

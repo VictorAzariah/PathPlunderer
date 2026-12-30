@@ -19,6 +19,8 @@ from pathplunderer.cli import (
     _build_xmlrpc_parser,
     main as cli_main,
 )
+from pathplunderer.constants import DEFAULT_STATUS_CODES, KNOWN_PATHS
+from pathplunderer.core.response_analyzer import format_status_codes
 from pathplunderer.modes.cloud import CloudScanner
 from pathplunderer.modes.dir.scanner import PathPlunderer
 from pathplunderer.modes.fuzz import FuzzScanner
@@ -104,12 +106,12 @@ def test_dir_parser_all_options_and_aliases(tmp_path):
         "--wayback-all",
         "--wayback-output", str(tmp_path / "wb.txt"),
         "--wayback-filter-status", "200,403",
-        "--probe",
+        "--no-probe",
         "--probe-path", "/admin",
         "--probe-path", "/internal",
         "--list-dir",
         "--param-mine",
-        "--secrets",
+        "--no-secrets",
         "--wp-detect",
         "--smart",
         "--thorough",
@@ -135,6 +137,22 @@ def test_dir_parser_all_options_and_aliases(tmp_path):
     assert args.no_status is True
     assert args.verbose == 2
     assert args.codes == [200, 301, 302]
+    assert args.probe is False
+    assert args.extract_secrets is False
+
+    default_args = p.parse_args(["-u", "https://example.com"])
+    assert default_args.probe is True
+    assert default_args.extract_secrets is True
+    assert default_args.enable_sourcemaps is True
+    assert default_args.browser_assets is False
+    assert default_args.choose_wordlist is None
+    assert default_args.codes == DEFAULT_STATUS_CODES
+    assert format_status_codes(DEFAULT_STATUS_CODES) == "200-399,401,403,500-599"
+
+    quick_args = p.parse_args(["-u", "https://example.com", "--cw", "quick"])
+    assert quick_args.choose_wordlist == "quick"
+    interactive_args = p.parse_args(["-u", "https://example.com", "--cw"])
+    assert interactive_args.choose_wordlist == "__interactive__"
 
 
 def test_subdomain_vhost_fuzz_cloud_xmlrpc_parsers(tmp_path):
@@ -197,6 +215,9 @@ def test_subdomain_vhost_fuzz_cloud_xmlrpc_parsers(tmp_path):
         ["-m", "dir", "-u", "http://127.0.0.1", "-t", "0"],
         ["-m", "dir", "-u", "http://127.0.0.1", "--client-key", "key.pem"],
         ["-m", "dir", "-u", "http://127.0.0.1", "-Xr", "[invalid("],
+        ["-m", "dir", "-u", "http://127.0.0.1", "--probe"],  # removed; probe is ON by default
+        ["-m", "dir", "-u", "http://127.0.0.1", "--secrets"],  # removed; secrets is ON by default
+        ["-m", "dir", "-u", "http://127.0.0.1", "--cw", "unknown_preset"],
         ["-m", "dir", "-u"],  # missing value
         ["-m", "dir", "--crawl-path"],  # missing value
         ["-m", "dir", "-w", "x.txt"],  # missing -u
@@ -218,7 +239,7 @@ def test_help_and_version_output(capsys):
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "PathPlunderer v4.3.1" in capsys.readouterr().out
+    assert "PathPlunderer v4.4.0" in capsys.readouterr().out
 
     with pytest.raises(SystemExit):
         cli_main(["--help"])
@@ -238,12 +259,15 @@ def test_help_and_version_output(capsys):
             cli_main(["-m", mode, "--help"])
         assert m_exc.value.code == 0
         m_out = capsys.readouterr().out
-        assert "4.3.1" in m_out
+        assert "4.4.0" in m_out
         if mode == "dir":
             assert "--crawl-path" in m_out
             assert "--probe-path" in m_out
             assert "--case-sensitive-paths" in m_out
             assert "--debug-recursion" in m_out
+            assert "--no-sourcemaps" in m_out
+            assert "--browser-assets" in m_out
+            assert "--cw" in m_out and "quick" in m_out
             assert "/secure" in m_out and "/admin" in m_out
 
 
@@ -293,7 +317,6 @@ def test_dir_mode_features_exports_and_soft404(make_server, tmp_path):
         filter_regex="DROP_REGEX_MARKER",
         collect_backups=True,
         bypass_403=True,
-        extract_secrets=True,
         wp_detect=True,
         quiet=True,
         no_progress=True,
@@ -666,4 +689,62 @@ def test_dir_param_mine_robots_sitemap_and_wayback(make_server, tmp_path):
         s_wb.checkAndRun()
     assert wb_out.is_file()
     assert "backup.sql" in wb_out.read_text(encoding="utf-8")
+
+
+def test_default_status_codes_and_probe_defaults(make_server, tmp_path, capsys):
+    routes = {
+        "/": (200, {}, b"<html>home</html>"),
+        "/c201": (201, {}, b"created"),
+        "/c206": (206, {}, b"partial"),
+        "/c303": (303, {"Location": "/other"}, b"see-other"),
+        "/c308": (308, {"Location": "/perm"}, b"perm"),
+        "/c401": (401, {}, b"unauth"),
+        "/c403": (403, {}, b"forbidden"),
+        "/c418": (418, {}, b"teapot"),
+        "/c500": (500, {}, b"err500"),
+        "/c502": (502, {}, b"badgw"),
+        "/c503": (503, {}, b"unavail"),
+        "/c599": (599, {}, b"custom599"),
+        "/.htpasswd": (200, {}, b"alice:hash"),
+    }
+    srv = make_server(lambda m, p, h, b: routes.get(p, (404, {}, b"")))
+    wl = tmp_path / "w.txt"
+    wl.write_text("c201\nc206\nc303\nc308\nc401\nc403\nc418\nc500\nc502\nc503\nc599\n", encoding="utf-8")
+
+    scanner = PathPlunderer(
+        url=srv.base_url,
+        wordfile=str(wl),
+        threads=4,
+        quiet=False,
+        no_progress=True,
+        no_color=True,
+    )
+    results = scanner.checkAndRun()
+    header_out = capsys.readouterr().out
+    assert "200-399,401,403,500-599" in header_out
+    assert "Probe             ON" in header_out
+    assert "Secrets           ON" in header_out
+
+    by_path = {r.url.replace(srv.base_url, ""): r.status for r in results}
+    for ep, code in (
+        ("/c201", 201),
+        ("/c206", 206),
+        ("/c303", 303),
+        ("/c308", 308),
+        ("/c401", 401),
+        ("/c403", 403),
+        ("/c500", 500),
+        ("/c502", 502),
+        ("/c503", 503),
+        ("/c599", 599),
+    ):
+        assert by_path.get(ep) == code
+    assert "/c418" not in by_path
+    assert "/.htpasswd" in by_path
+
+    # Curated KNOWN_PATHS includes key missed files and omits noisy/hanging ones
+    for expected in ("/.htpasswd", "/.htaccess", "/.DS_Store", "/.svn/entries", "/appsettings.json", "/application.yml", "/WEB-INF/web.xml", "/v3/api-docs", "/swagger-ui.html", "/.kube/config"):
+        assert expected in KNOWN_PATHS
+    for removed in ("/__webpack_hmr", "/WebResource.axd", "/_next/static", "/static/", "/license.txt", "/phpMyAdmin", "/.dockerignore", "/phpmyadmin", "/pma", "/manager"):
+        assert removed not in KNOWN_PATHS
 

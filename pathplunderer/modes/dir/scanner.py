@@ -17,14 +17,17 @@ from string import ascii_letters
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
-from ...config import load_wordlist, normalize_cli_path, resolve_default_wordlist
+from ...config import load_quick_wordlist, load_wordlist, normalize_cli_path, resolve_default_wordlist
 from ...constants import (
+    AUTO_SITEMAP_FILENAMES,
     BACKUP_EXTS,
     DEFAULT_BLACKLIST,
     DEFAULT_DEPTH,
     DEFAULT_MAX_CRAWL_PAGES,
     DEFAULT_MAX_CRAWL_REQUESTS,
+    DEFAULT_MAX_PROBE_DIRS,
     DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_SITEMAP_DEPTH,
     DEFAULT_RATE_LIMIT,
     DEFAULT_RESP_LIMIT,
     DEFAULT_RETRY,
@@ -39,13 +42,17 @@ from ...core.rate_limiter import AdaptiveRequestController, RateLimiter
 from ...core.response_analyzer import (
     WildcardProfile,
     build_wildcard_profile,
-    extract_secrets,
+    format_status_codes,
     lister,
 )
+from ...core.secrets import deduplicate_secrets, extract_secrets, redact_secret
 from ...core.url_utils import (
+    canonical_dir_url,
     canonicalize_url,
     expand_url_with_context_paths,
+    extract_parent_dirs,
     normalize_context_path,
+    origin_url,
     resolve_url,
     same_origin,
     url_extension,
@@ -63,6 +70,7 @@ from ...output import (
     write_jsonl_results,
 )
 from ...version import VERSION
+from .asset_discovery import enumerate_browser_resources
 from .crawler import CrawlTask, RecursiveCrawler
 from .directory_listing import (
     DirectoryListing,
@@ -134,10 +142,10 @@ class PathPlunderer:
         wayback_all: bool = False,
         wayback_output: Optional[str] = None,
         wayback_filter_status: Optional[list] = None,
-        extract_secrets: bool = False,
+        extract_secrets: bool = True,
         extract_links: bool = False,
         wp_detect: bool = False,
-        probe: bool = False,
+        probe: bool = True,
         list_dir: bool = False,
         no_redirect: bool = False,
         param_mine: bool = False,
@@ -186,6 +194,11 @@ class PathPlunderer:
         max_crawl_pages: int = DEFAULT_MAX_CRAWL_PAGES,
         max_crawl_requests: int = DEFAULT_MAX_CRAWL_REQUESTS,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        max_sitemap_depth: int = DEFAULT_MAX_SITEMAP_DEPTH,
+        max_probe_dirs: int = DEFAULT_MAX_PROBE_DIRS,
+        enable_sourcemaps: bool = True,
+        browser_assets: bool = False,
+        quick_wordlist: bool = False,
         output_jsonl: Optional[str] = None,
         output_csv: Optional[str] = None,
         save_state_file: Optional[str] = None,
@@ -194,8 +207,18 @@ class PathPlunderer:
     ) -> None:
         # ── Wordlist loading ──
         self.wordlist: List[str] = []
+        self.quick_wordlist = bool(quick_wordlist)
+        self.quick_wordlist_files: List[str] = []
         skip_wordlist = bool(bypass_only or wayback_only or (wayback_all and not wayback))
-        if wordfile and wordfile != "-":
+        if self.quick_wordlist and not skip_wordlist:
+            self.wordlist, q_paths = load_quick_wordlist(
+                offset=wordlist_offset,
+                pattern_file=pattern_file,
+            )
+            self.quick_wordlist_files = [p.name for p in q_paths]
+            wordfile = "quick (" + ", ".join(self.quick_wordlist_files) + ")"
+            skip_wordlist = True
+        if wordfile and wordfile != "-" and not self.quick_wordlist:
             wordfile = normalize_cli_path(wordfile) or wordfile
 
         default_wl = resolve_default_wordlist()
@@ -281,6 +304,11 @@ class PathPlunderer:
         self.max_crawl_pages = max_crawl_pages
         self.max_crawl_requests = max_crawl_requests
         self.max_redirects = max_redirects
+        self.max_sitemap_depth = max(1, int(max_sitemap_depth))
+        self.max_probe_dirs = max(1, int(max_probe_dirs))
+        self.enable_sourcemaps = bool(enable_sourcemaps)
+        self.browser_assets = bool(browser_assets)
+        self.source_map_sources: List[str] = []
 
         self._stop = threading.Event()
         self._pause = threading.Event()
@@ -532,6 +560,8 @@ class PathPlunderer:
         meta_bits: List[str] = []
         if result.note:
             meta_bits.append(result.note)
+        if result.discovery_source and result.discovery_source not in ("wordlist", "root", "seed") and result.discovery_source not in result.note.lower():
+            meta_bits.append(f"via:{result.discovery_source}")
         if result.content_type and ("CRAWL" in result.note or "PROBE" in result.note):
             meta_bits.append(f"ct:{result.content_type}")
         if result.source_page and ("CRAWL" in result.note or "PROBE" in result.note or "LISTING" in result.note):
@@ -1046,6 +1076,94 @@ class PathPlunderer:
             if pbar:
                 pbar.close()
 
+    def _build_robots_sitemap_seeds(self) -> List[Tuple[str, str]]:
+        """Build deduplicated robots.txt and common *sitemap* URLs to check across target & origin."""
+        roots: List[str] = []
+        seen_roots: Set[str] = set()
+        for candidate_root in (self.base_url, self.url, origin_url(self.url) + "/"):
+            if not candidate_root:
+                continue
+            norm_root = canonical_dir_url(candidate_root, case_sensitive=True)
+            root_key = canonical_dir_url(candidate_root, case_sensitive=self.case_sensitive_paths)
+            if root_key in seen_roots:
+                continue
+            seen_roots.add(root_key)
+            roots.append(norm_root)
+
+        seed_specs: List[Tuple[str, str]] = [("robots.txt", "robots")] + [
+            (fname, "sitemap") for fname in AUTO_SITEMAP_FILENAMES
+        ]
+        seeds: List[Tuple[str, str]] = []
+        seen_urls: Set[str] = set()
+        for root in roots:
+            for fname, disc_src in seed_specs:
+                u = root + fname
+                key = self.registry.endpoint_key(u)
+                if key not in seen_urls:
+                    seen_urls.add(key)
+                    seeds.append((u, disc_src))
+        return seeds
+
+    def _build_probe_dirs(self) -> List[str]:
+        """Collect all deduplicated non-listing directories to probe (keeping --crawl-path isolated)."""
+        excluded_sources: Set[str] = set()
+        for cp in self.crawl_paths:
+            norm_cp = normalize_context_path(cp).rstrip("/") or "/"
+            excluded_sources.add(f"crawl:{norm_cp}")
+            excluded_sources.add(f"robots:{norm_cp}")
+            excluded_sources.add(f"sitemap:{norm_cp}")
+
+        origin_root = origin_url(self.url) + "/"
+        raw_dirs: List[str] = [self.url, self.base_url, origin_root]
+        raw_dirs.extend(self.recursion_manager.scanned_urls())
+        raw_dirs.extend(self.recursion_manager.list_scheduled_urls())
+
+        with self._lock:
+            results_snapshot = list(self.results)
+
+        for res in results_snapshot:
+            if res.status <= 0 or res.status >= 404:
+                continue
+            if res.discovery_source in excluded_sources:
+                continue
+            if res.discovery_source in ("dir_listing_parse", "probe"):
+                continue
+            if not same_origin(res.url, self.url):
+                continue
+
+            parsed = urlparse(res.url)
+            if (parsed.path or "/").endswith("/"):
+                raw_dirs.append(canonical_dir_url(res.url, case_sensitive=True))
+            elif res.redirect:
+                resolved_redir = resolve_url(res.url, res.redirect)
+                if (
+                    resolved_redir
+                    and same_origin(resolved_redir, self.url)
+                    and (urlparse(resolved_redir).path or "/").endswith("/")
+                ):
+                    raw_dirs.append(canonical_dir_url(resolved_redir, case_sensitive=True))
+
+            raw_dirs.extend(
+                extract_parent_dirs(
+                    res.url,
+                    origin_root,
+                    case_sensitive=self.case_sensitive_paths,
+                )
+            )
+
+        deduped: List[str] = []
+        seen_keys: Set[str] = set()
+        for d in raw_dirs:
+            if not d or not same_origin(d, self.url):
+                continue
+            norm_d = canonical_dir_url(d, case_sensitive=True)
+            key = canonical_dir_url(norm_d, case_sensitive=self.case_sensitive_paths)
+            if key in seen_keys or self.recursion_manager.is_dir_listing(norm_d):
+                continue
+            seen_keys.add(key)
+            deduped.append(norm_d)
+        return sorted(deduped)
+
     def _run_crawl_from_seeds(
         self,
         seed_urls: List[CrawlTask],
@@ -1060,6 +1178,7 @@ class PathPlunderer:
 
         crawler = RecursiveCrawler(
             base_url=self.url,
+            given_url=self.base_url,
             registry=self.registry,
             recursion_manager=self.recursion_manager,
             response_filter=self.response_filter,
@@ -1071,6 +1190,10 @@ class PathPlunderer:
             max_pages=self.max_crawl_pages,
             max_requests=self.max_crawl_requests,
             max_redirects=self.max_redirects,
+            max_sitemap_depth=self.max_sitemap_depth,
+            enable_sourcemaps=self.enable_sourcemaps,
+            allowed_codes=set(self.codes),
+            source_map_sources=self.source_map_sources,
             threads=self.threads,
             same_origin_only=True,
             dont_scan=self.dont_scan,
@@ -1404,6 +1527,41 @@ class PathPlunderer:
                                         prefetched_resp=r_obj,
                                     )
                                 )
+                        if cand.depth == 0:
+                            base_key = self.registry.endpoint_key(base)
+                            if self.browser_assets:
+                                browser_urls = enumerate_browser_resources(
+                                    base,
+                                    timeout=max(10, self.timeout),
+                                    same_origin_only=True,
+                                    no_color=self.no_color,
+                                )
+                                for bu in browser_urls:
+                                    k_bu = self.registry.endpoint_key(bu)
+                                    if k_bu not in added_pf and k_bu != base_key:
+                                        added_pf.add(k_bu)
+                                        seed_tasks.append(
+                                            CrawlTask(
+                                                url=bu,
+                                                depth=0,
+                                                source_page=base,
+                                                discovery_source="browser_cdp",
+                                                note_tag="BROWSER",
+                                            )
+                                        )
+                            for rs_url, rs_source in self._build_robots_sitemap_seeds():
+                                k_rs = self.registry.endpoint_key(rs_url)
+                                if k_rs not in added_pf and k_rs != base_key:
+                                    added_pf.add(k_rs)
+                                    seed_tasks.append(
+                                        CrawlTask(
+                                            url=rs_url,
+                                            depth=0,
+                                            source_page=base,
+                                            discovery_source=rs_source,
+                                            note_tag="ROBOTS" if rs_source == "robots" else "SITEMAP",
+                                        )
+                                    )
                         self._run_crawl_from_seeds(seed_tasks, cancel_event=dir_cancel)
 
                     self._interrupt.poll()
@@ -1433,9 +1591,7 @@ class PathPlunderer:
         if self.probe and not self._stop.is_set():
             probe_cancel = self._interrupt.begin_scope("phase", "Probe")
             try:
-                probe_dirs = sorted(
-                    d for d in self.recursion_manager.scanned_urls() if not self.recursion_manager.is_dir_listing(d)
-                )
+                probe_dirs = self._build_probe_dirs()
                 prober = ProbeRunner(
                     base_url=self.url,
                     registry=self.registry,
@@ -1443,6 +1599,8 @@ class PathPlunderer:
                     request_fn=lambda m, u, **kw: self.http_client.request(m, u, cancel_event=probe_cancel, **kw),
                     on_result=lambda r, _log_s: self._record_and_print_result(r, print_line=True),
                     probe_paths=self.probe_paths,
+                    allowed_codes=set(self.codes),
+                    max_probe_dirs=self.max_probe_dirs,
                     threads=self.threads,
                     dont_scan=self.dont_scan,
                     do_extract_secrets=self.do_extract_secrets,
@@ -1485,6 +1643,7 @@ class PathPlunderer:
                         pause_event=self._pause,
                         interrupt_poll=self._interrupt.poll,
                         on_result=lambda r, line: (
+                            self.registry.mark_requested(r.url),
                             self._record_and_print_result(r, print_line=False),
                             tqdm.write(line),
                             self._log(line),
@@ -1569,6 +1728,14 @@ class PathPlunderer:
                     on_log=self._log,
                 )
                 if not self._interrupt.is_aborted(sec_cancel):
+                    cached_bodies: Dict[str, str] = {}
+                    with self._lock:
+                        for b_url, b_txt in self._pending_secret_urls:
+                            if b_txt:
+                                cached_bodies[b_url] = b_txt
+                        for b_url, b_txt in self._crawl_page_bodies:
+                            if b_txt and b_url not in cached_bodies:
+                                cached_bodies[b_url] = b_txt
                     run_secrets_crawl(
                         results=self.results,
                         all_secrets=self.all_secrets,
@@ -1576,6 +1743,9 @@ class PathPlunderer:
                         threads=self.threads,
                         no_color=self.no_color,
                         stop_event=self._stop,
+                        cached_bodies=cached_bodies,
+                        registry=self.registry,
+                        same_origin_only=True,
                         cancel_event=sec_cancel,
                         pause_event=self._pause,
                         interrupt_poll=self._interrupt.poll,
@@ -1658,7 +1828,7 @@ class PathPlunderer:
             ("Wordlist", str(self.wordfile)),
             ("Threads", str(self.threads)),
             ("Extensions", ",".join(e.lstrip(".") for e in self.exts if e) or "(none)"),
-            ("Status Codes", ",".join(map(str, self.codes))),
+            ("Status Codes", format_status_codes(self.codes)),
             ("Blacklist", ",".join(map(str, self.blacklist_codes))),
             ("Method", self.methods),
             ("User-Agent", (self.user_agent[:55] + "...") if len(self.user_agent) > 55 else self.user_agent),
@@ -1673,6 +1843,8 @@ class PathPlunderer:
                 else "OFF",
             ),
             ("Crawl", "ON" if self.crawl else "OFF"),
+            ("Sourcemaps", "ON" if (self.crawl and self.enable_sourcemaps) else "OFF"),
+            ("Browser Assets", "ON (CDP/Playwright)" if self.browser_assets else "OFF"),
             ("403 Bypass", "ON" if self.bypass_403 else "OFF"),
             ("Wayback", "ON" if (self.wayback or self.wayback_only) else "OFF"),
             ("Probe", "ON" if self.probe else "OFF"),
@@ -1721,22 +1893,32 @@ class PathPlunderer:
         tqdm.write(f"  ╚{'═'*13}╝")
 
         if self.all_secrets:
-            seen_final: Set[str] = set()
-            uniq_secrets: List[Dict[str, Any]] = []
-            for s in self.all_secrets:
-                key = s["type"] + "|" + s["value"][:80]
-                if key not in seen_final:
-                    seen_final.add(key)
-                    uniq_secrets.append(s)
+            uniq_secrets = deduplicate_secrets(self.all_secrets)
             self.all_secrets = uniq_secrets
             red_b = "" if self.no_color else (Fore.RED + Style.BRIGHT)
             red = "" if self.no_color else Fore.RED
             yel = "" if self.no_color else Fore.YELLOW
             rst = "" if self.no_color else Fore.RESET
-            tqdm.write(f"{red_b}\n  ⚡ {len(uniq_secrets)} UNIQUE SECRET(S) FOUND:{rst_all}")
+            tqdm.write(f"{red_b}\n  ⚡ {len(uniq_secrets)} SECRET FINDING(S) REPORTED (deduped by file+line+value):{rst_all}")
             for s in uniq_secrets:
-                tqdm.write(f"{red}    [{s['type']}] {s['value'][:120]}{rst}")
-                tqdm.write(f"{yel}      → {s['url']}{rst}")
+                cls = str(s.get("classification") or "")
+                conf = str(s.get("confidence") or "")
+                method = str(s.get("detection_method") or "")
+                preview = str(s.get("redacted_value") or redact_secret(str(s.get("value") or ""), cls))
+                src_file = str(s.get("source_file") or s.get("url") or "")
+                line_no = s.get("line", 1)
+                tags = ", ".join(t for t in (conf, cls, method) if t)
+                tqdm.write(f"{red}    [{s['type']}] ({tags}) {preview[:120]}{rst}")
+                tqdm.write(f"{yel}      → {src_file}:{line_no}  ({s.get('url', '')}){rst}")
+                if s.get("decoded_preview"):
+                    tqdm.write(f"{yel}      ↳ decoded match: {s['decoded_preview'][:100]}{rst}")
+                if s.get("crypto_context"):
+                    cc = s["crypto_context"]
+                    cc_str = " ".join(f"{k}={v}" for k, v in cc.items() if k != "context_id")
+                    tqdm.write(f"{yel}      ↳ crypto: {cc_str[:140]}{rst}")
+        if self.source_map_sources:
+            cyn = "" if self.no_color else Fore.CYAN
+            tqdm.write(f"{cyn}  [SOURCE-MAPS] Discovered {len(self.source_map_sources)} original source path(s) from .map files{rst}")
 
         tqdm.write(f"\n  Total: {len(self.results)} results  |  Time: {elapsed:.2f}s")
         yel = "" if self.no_color else Fore.YELLOW

@@ -7,6 +7,7 @@ from pathplunderer.core.url_utils import (
     are_equivalent_urls,
     canonical_dir_url,
     canonicalize_url,
+    expand_robots_url,
     expand_url_with_context_paths,
     extract_parent_dirs,
     is_within_subpath,
@@ -108,3 +109,80 @@ def test_deduplication_registry_and_redirect_loops():
     # Redirect loop detection
     assert reg.record_redirect("https://example.com/a", "https://example.com/b") is True
     assert reg.record_redirect("https://example.com/b", "https://example.com/a") is False
+
+
+def test_expand_robots_url_checks_given_and_base_urls():
+    # Root-relative /page with subpath target checks both /app/page and /page
+    expanded = expand_robots_url(
+        "/page",
+        "https://example.com/robots.txt",
+        target_url="https://example.com/app/",
+        given_url="https://example.com/app/",
+    )
+    assert expanded == [
+        ("https://example.com/app/page", "target"),
+        ("https://example.com/page", "base"),
+    ]
+
+    # When robots.txt lives under /app/robots.txt, still checks both /app/page and /page
+    expanded_sub = expand_robots_url(
+        "/page?tab=2#frag",
+        "https://example.com/app/robots.txt",
+        target_url="https://example.com/app/",
+        given_url="https://example.com/app/",
+    )
+    assert expanded_sub == [
+        ("https://example.com/app/page?tab=2", "target"),
+        ("https://example.com/page?tab=2", "base"),
+    ]
+
+    # Avoids double-prefixing /app/app/secret or inventing /secret when robots specifies /app/secret
+    expanded_prefixed = expand_robots_url(
+        "/app/secret",
+        "https://example.com/robots.txt",
+        target_url="https://example.com/app/",
+        given_url="https://example.com/app/",
+    )
+    assert expanded_prefixed == [("https://example.com/app/secret", "target")]
+
+    # Deduplicates when user gave origin root
+    expanded_root = expand_robots_url(
+        "/page",
+        "https://example.com/robots.txt",
+        target_url="https://example.com/",
+        given_url="https://example.com/",
+    )
+    assert expanded_root == [("https://example.com/page", "target")]
+
+    # Checks given URL, redirected target URL, and origin base URL
+    expanded_redir = expand_robots_url(
+        "/page",
+        "https://example.com/robots.txt",
+        target_url="https://example.com/portal/",
+        given_url="https://example.com/app/",
+    )
+    assert expanded_redir == [
+        ("https://example.com/app/page", "target"),
+        ("https://example.com/portal/page", "target"),
+        ("https://example.com/page", "base"),
+    ]
+
+    # Absolute URLs stay untouched
+    expanded_abs = expand_robots_url(
+        "https://example.com/custom-sitemap.xml",
+        "https://example.com/robots.txt",
+        target_url="https://example.com/app/",
+        given_url="https://example.com/app/",
+    )
+    assert expanded_abs == [("https://example.com/custom-sitemap.xml", "source")]
+
+    # Cross-origin URLs are excluded when same_origin_only=True
+    assert (
+        expand_robots_url(
+            "https://evil.example.org/page",
+            "https://example.com/robots.txt",
+            target_url="https://example.com/app/",
+            given_url="https://example.com/app/",
+        )
+        == []
+    )

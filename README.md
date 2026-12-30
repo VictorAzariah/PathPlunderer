@@ -19,7 +19,7 @@
 `dir` · `subdomain` · `vhost` · `fuzz` · `cloud` · `xmlrpc`
 
 [![Python](https://img.shields.io/badge/python-3.8%2B-00BFFF?style=plastic&logo=python&logoColor=white)](https://python.org)
-[![Version](https://img.shields.io/badge/version-4.3.1-FF1493?style=plastic&logo=github&logoColor=white)](https://github.com/VictorAzariah/PathPlunderer/releases)
+[![Version](https://img.shields.io/badge/version-4.4.0-FF1493?style=plastic&logo=github&logoColor=white)](https://github.com/VictorAzariah/PathPlunderer/releases)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-00C853?style=plastic&logo=linux&logoColor=white)]()
 
 *Inspired by [gobuster](https://github.com/OJ/gobuster) · [feroxbuster](https://github.com/epi052/feroxbuster) · [loxs](https://github.com/coffinxp/loxs) · [cloud_enum](https://github.com/initstring/cloud_enum) · [lazys3](https://github.com/nahamsec/lazys3) · [SecLists](https://github.com/danielmiessler/SecLists)*
@@ -39,7 +39,7 @@
 PathPlunderer is a modular Python web reconnaissance suite built for authorized security testing. It combines smart recursive directory brute-forcing, live queue-based endpoint crawling, independent crawl/probe path contexts, interactive `Ctrl+C` scan control, open directory listing parsing, 403 bypasses, hidden parameter mining, leaked secret detection, Wayback Machine enrichment, subdomain enumeration, virtual host discovery, parameter/header/body fuzzing, multi-cloud bucket enumeration, and WordPress XML-RPC credential checks in one unified CLI.
 
 ```bash
-python PathPlunderer.py -m dir -u https://target.com -x php --probe --secrets --bypass-403 --wayback --wayback-filter-status 200,301
+python PathPlunderer.py -m dir -u https://target.com -x php --bypass-403 --wayback --wayback-filter-status 200,301
 ```
 
 <p align="center">
@@ -52,7 +52,7 @@ python PathPlunderer.py -m dir -u https://target.com -x php --probe --secrets --
 
 Most directory brute-forcers force an awkward trade-off: tools like **Gobuster** stay completely flat (`dir` only, no recursion or crawling), **Dirsearch** or **Feroxbuster** require chaining separate tools for parameter mining, 403 bypassing, secrets extraction, Wayback URLs, subdomains, vhosts, and cloud buckets — and pressing `Ctrl+C` aborts everything or wastes thousands of requests spidering static `/images/` folders and open `Index of /` listings.
 
-**PathPlunderer v4.3.1** fixes these pain points directly in the scanner engine:
+**PathPlunderer v4.4.0** fixes these pain points directly in the scanner engine:
 
 ### 1. Intelligence Over Blind Brute-Force
 - **Smart Static-Asset Skip Recursion (ON by default)**: Automatically recurses into high-value paths (`/admin/`, `/api/`, `/v1/`, `/uploads/`, `/config/`, `/backup/`) while skipping static noise (`/images/`, `/css/`, `/fonts/`, `/static/`, `/vendor/`, `/locale/`), eliminating wasted traffic unless `--recurse` is explicitly requested.
@@ -67,35 +67,43 @@ Most directory brute-forcers force an awkward trade-off: tools like **Gobuster**
   - Double `Ctrl+C` aborts immediately with zero hung threads.
 
 ### 3. Deeper Endpoint Discovery Without Context Flattening
-- **Live Queue-Based Recursive Crawler**: Discovers endpoints across HTML (`href`, `src`, `action`, `iframe`, `script`, `link`, `srcset`, `meta refresh`), JavaScript calls (`fetch`, `axios`, `$.get`, `import`/`require`), CSS `url(...)`, `robots.txt`, and XML sitemaps, queueing child URLs immediately instead of running batch-only passes.
+- **Live Queue-Based Recursive Crawler**: Discovers endpoints across HTML (`href`, `src`, `action`, `iframe`, `script`, `link`, `srcset`, `meta refresh`), JavaScript/TypeScript/CSS assets (`.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.map`, `.json`, `.css`, ES static/dynamic `import()`, CommonJS `require`, CSS `@import`/`url()`), **Source Map v3 & indexed `.map` files** (`//# sourceMappingURL=...`, `SourceMap` headers, inline `data:application/json;...;base64,...` maps — disable via `--no-sourcemaps`), automatic `robots.txt` checking, and `*sitemap*` discovery (XML/namespaced/CDATA, recursive `sitemapindex` capped by `--max-sitemap-depth`, gzipped `.xml.gz` / `sitemap_index.xml.gz`, plain-text, JSON, HTML sitemaps, `Link:` headers, and `<link rel="sitemap">`). Relative paths from both `robots.txt` and sitemaps (e.g. `/page`) are checked against the origin root, originally supplied target URL, and target base-directory URL without double-prefixing.
+- **Optional Runtime Browser Resource Enumeration (`--browser-assets`)**: Uses Playwright (if installed) or an isolated headless Chromium/Chrome/Edge instance via loopback Chrome DevTools Protocol (CDP) to collect same-origin runtime-loaded JS/CSS/JSON/map resources and feed them into the crawl + source-map + secrets pipeline. *(Note: performs automated resource enumeration only — it does not inspect an interactive user DevTools Sources panel UI.)*
 - **Independent Multi-Path Contexts (`--crawl-path` & `--probe-path`)**: Preserves original source-page / target path context (never flattening everything to `/`) while letting you test additional base prefixes (e.g., `/secure`, `/portal`, `/admin`) independently across crawl and probe results.
 - **Multi-Probe Soft-404 & Wildcard Calibration**: Probes random file, trailing-slash directory, and extension targets before scanning, catching custom 404 templates, catch-all redirects, and dynamic error pages without hiding real endpoints.
 - **Adaptive Rate Control**: Understands `429`/`503` `Retry-After` headers and consecutive timeouts, scaling down and recovering gradually rather than flooding a struggling target.
 
 ### 4. Built-In Post-Discovery Recon Suite & 6 Modes in One Tool
 Instead of piping output between five unrelated scripts, PathPlunderer executes the full recon chain automatically when requested:
-- **`--probe`**: Checks well-known sensitive files (`.git/config`, `.env`, Swagger/OpenAPI, actuator endpoints, backups) plus asset-derived paths.
+- **Probe (ON by default, disable via `--no-probe`)**: Checks a curated, categorized sensitive-file collection (`env_and_config`, `deployment_and_framework`, `source_control`, `backups_and_archives`, `api_and_schema`, `debug_and_diagnostics`, `app_metadata`) across all discovered non-listing directories (capped safely at 100 directories) plus asset-derived paths, labeling `dir:` and `file:` in results.
 - **`--bypass-403` / `--bypass-only`**: Runs 100+ path, encoding, method, IIS/Tomcat/Spring Boot, and CDN header bypass variations automatically on `403` hits.
 - **`--param-mine`**: Hunts hidden `GET`, `POST` form, `JSON`, and `X-*` header parameters using cache-busters and length/hash diffing, flagging reflected inputs.
-- **`--secrets`**: Scans responses and deep-crawls linked `.js`/`.json`/`.env`/`.yaml` assets against 40+ regex patterns (AWS/GCP/Azure keys, JWTs, Stripe/GitHub/Slack/Discord tokens, DB URIs, private keys).
+- **Enhanced Passive Secrets Engine (ON by default, disable via `--no-secrets`)**: Scans responses, linked `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`/`.map`/`.json`/`.css`/`.env`/`.yaml`/config assets (strictly same-origin by default), and source-map `sourcesContent` with zero external key-validation calls:
+  - Context-classified **Google API / Maps / Gemini / OAuth** keys and **Firebase** client configuration (`public_config`, `info`) vs. credentials (`Firebase Credential`, `Firebase Server Key`).
+  - **Hardcoded AES Key & IV correlation** for CryptoJS (including obfuscated/minified `n().enc.Utf8.parse(...)` & `n().AES.encrypt(..., { iv, mode: CBC, padding: Pkcs7 })`), Node `createCipheriv`/`createDecipheriv`, Java `SecretKeySpec`/`IvParameterSpec`, Python `AES.new`, and PHP `openssl_encrypt`/`openssl_decrypt` — without flagging arbitrary 16/24/32-char strings.
+  - **Low-FP password & email detection** using meaningful variable names, placeholder/prose/code-reference filtering, and Shannon entropy + character-class confidence scoring.
+  - **Safe single-pass Base64 inspection** (`atob`, `Base64.parse`, `Buffer.from(..., "base64")`, and bounded standalone standard/URL-safe Base64 literals) preserving original `encoded_value`, source file, and line number with zero recursive decode loops.
+  - **Location-aware deduplication**: Retains the same secret when found on different lines or in different files; suppresses exact duplicates only on the same line in the same file.
+  - **Redacted console/log output** showing type, confidence, classification, `source_file:line`, and detection method (full structured metadata kept in JSON reports).
+- **Default HTTP Status Codes (`200-399,401,403,500-599`)**: Displays all 2xx, all 3xx, `401`, `403`, and all 5xx responses by default across dirbusting, crawling, and probing; override anytime with `-s/--status-codes`.
 - **`--wayback`**: Surfaces archived URLs via the Wayback CDX API with optional live verification.
 - **Six Built-In Modes (`dir`, `subdomain`, `vhost`, `fuzz`, `cloud`, `xmlrpc`)** + **73 bundled wordlists** inside `Wordlists/` (`common.txt` loads automatically when `-w` is omitted).
 
 ### 5. Bundled Wordlists Everywhere & `loxs`-Style `Tab` CLI Selector (`-w ?` / `--cw` / `--wordlists`)
 Unlike tools that force you to memorize SecLists paths on disk every scan:
 - **Works From Any Directory On Any OS**: All 73 curated wordlists ship directly inside the installed package (`site-packages/pathplunderer/Wordlists/`) — running `pathplunderer -m dir -u https://target.com` or `-w big.txt` / `-w common.txt` works cleanly from `/tmp`, `~`, or `C:\` on Linux, Windows, and macOS without `"common.txt not found"` errors.
-- **Interactive Wordlist Menu & `Tab`-Key All-List Suggestions (`prompt_toolkit`)**: Inspired by [`coffinxp/loxs`](https://github.com/coffinxp/loxs), use `-w ?`, `--cw` / `--choose-wordlist` (or simply omit `-w` interactively in `subdomain`, `vhost`, `fuzz`, or `-P` in `xmlrpc`) and press **`Tab`** to pop open a live dropdown showing **all 73 bundled wordlists** (recommended lists first, with word counts and sizes) alongside Tab-completed filesystem paths (`~/`, `/`, `.\`).
+- **Interactive Wordlist Menu, `--cw quick` Preset & `Tab`-Key Suggestions (`prompt_toolkit`)**: Inspired by [`coffinxp/loxs`](https://github.com/coffinxp/loxs), use `-w ?` or `--cw` / `--choose-wordlist` to pick interactively with `Tab` dropdown suggestions showing all 73 bundled wordlists + filesystem paths (`~/`, `/`, `.\`). In `dir` mode, pass **`--cw quick`** to load a deduplicated combined wordlist from the medium RAFT lists (`raft-medium-directories.txt`, `raft-medium-files.txt`, `raft-medium-words.txt` — `small.txt` removed from quick/recommended selection).
 - **One-Command Catalog Browser**: Run `pathplunderer --wordlists` anywhere to inspect all 73 bundled lists grouped by category.
 
 ### Side-by-Side Comparison
 
-| Capability | PathPlunderer v4.3.1 | Gobuster | Dirsearch | ffuf | Feroxbuster |
+| Capability | PathPlunderer v4.4.0 | Gobuster | Dirsearch | ffuf | Feroxbuster |
 |---|---|---|---|---|---|
 | Interactive `Ctrl+C` **Skip Current Dir vs Stop** | ✅ `[s]kip / [q]uit / [c]ontinue` | ❌ Aborts | ⚠️ Pause/Quit | ❌ Aborts | ⚠️ Cancel/Menu |
 | **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** (`-w ?` / `--cw`) | ✅ Auto-resolved anywhere | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
 | **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
 | **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
-| Live Queue Recursive **HTML/JS/CSS/Sitemap Crawler** | ✅ Built-in | ❌ | ❌ | ❌ | ✅ Link extraction |
+| Live Queue Recursive **HTML/JS/TS/CSS/SourceMap/Robots/Sitemap Crawler** | ✅ Built-in + `--browser-assets` | ❌ | ❌ | ❌ | ✅ Link extraction |
 | Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
 | Built-in **403 Bypass** + **Param Miner** + **Secrets** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
@@ -230,6 +238,9 @@ pathplunderer --wordlists
 # Interactively pick or Tab-complete a wordlist before scanning
 pathplunderer -m dir -u https://target.com -w ?
 pathplunderer -m subdomain --domain target.com --cw
+
+# Use the curated medium RAFT quick preset in dir mode (excludes small.txt)
+pathplunderer -m dir -u https://target.com --cw quick
 ```
 
 ---
@@ -253,24 +264,36 @@ Fixed-width columns displaying HTTP status, method, line/word/byte counts, URL, 
 | 1 | Calibration | Always | Auto scheme/redirect detection, latency sizing, multi-probe wildcard & soft-404 calibration |
 | 2 | Dir Scan | Always | Concurrent wordlist × extension enumeration (`Wordlists/common.txt` by default) |
 | 3 | Rescans | `-g`, `-E`, `--links` | Re-scans discovered paths with harvested words or extensions |
-| 4 | Live Crawler | Always (off via `--no-crawl`) | Concurrent queue crawling HTML, JS, CSS `url()`, `robots.txt`, and XML sitemaps |
-| 5 | Probe | `--probe` / `--probe-path` | Probes ~130+ well-known sensitive endpoints & asset-derived paths |
+| 4 | Live Crawler | Always (off via `--no-crawl`) | Concurrent queue crawling HTML, JS/TS/CSS assets & imports, source maps (off via `--no-sourcemaps`), `robots.txt`, and `*sitemap*` files |
+| 5 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts |
 | 6 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
 | 7 | Param Miner | `--param-mine` | Mines hidden GET/POST/JSON parameters and `X-*` headers with reflection checks |
 | 8 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
-| 9 | Secrets | `--secrets` | Extracts leaked keys/tokens/credentials across responses and linked scripts/configs |
+| 9 | Secrets | Always (off via `--no-secrets`) | Passive detection: cloud/API keys, Firebase config vs creds, AES key/IV, Base64, passwords/emails, source-map `sourcesContent` (location-aware dedup) |
 | 10 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
 
 #### Essential Examples
 
 ```bash
-# Quick default scan (smart recursion + live crawl + Wordlists/common.txt)
+# Quick default scan (smart recursion + live crawl + source maps + probe + secrets + common.txt)
 pathplunderer -m dir -u https://target.com
+
+# Quick RAFT-medium preset (excludes small.txt, deduplicates entries)
+pathplunderer -m dir -u https://target.com --cw quick
+
+# Enumerate runtime browser-loaded JS/CSS/JSON/map resources (Playwright or local headless CDP)
+pathplunderer -m dir -u https://target.com --browser-assets
+
+# Disable default-ON probe, secrets, or source-map inspection
+pathplunderer -m dir -u https://target.com --no-probe --no-secrets --no-sourcemaps
+
+# Custom status-code filter (overrides default 200-399,401,403,500-599 across dirbust, crawl & probe)
+pathplunderer -m dir -u https://target.com -s 200,301,403
 
 # Custom wordlist + extensions + aggressive thread count
 pathplunderer -m dir -u https://target.com -w Wordlists/directory-list-2.3-medium.txt -x php,bak,zip,json -t 80
 
-# Thorough recon scan (smart word/backup discovery + extensions + probe + param-mine + secrets + 403 bypass)
+# Thorough recon scan (smart word/backup discovery + extensions + param-mine + 403 bypass; probe & secrets already ON)
 pathplunderer -m dir -u https://target.com -x php --thorough --bypass-403 --wp-detect
 ```
 
@@ -284,7 +307,7 @@ pathplunderer -m dir -u https://example.com/app/ \
     --crawl-path /secure \
     --crawl-path /portal
 
-# Check probed sensitive paths at target dir + /admin and /internal (--probe auto-enabled)
+# Check probed sensitive paths across discovered dirs + /admin and /internal
 pathplunderer -m dir -u https://example.com \
     --probe-path /admin \
     --probe-path /internal
@@ -418,7 +441,7 @@ pathplunderer -m xmlrpc -u https://target.com -U users.txt -P passwords.txt --bu
 
 ---
 
-## 📦 Modular Architecture (v4.3.1)
+## 📦 Modular Architecture (v4.4.0)
 
 ```text
 PathPlunderer/
@@ -428,22 +451,23 @@ PathPlunderer/
 ├── MANIFEST.in                 # Source/wheel package data manifest
 ├── pathplunderer/
 │   ├── __main__.py             # `python -m pathplunderer` entrypoint
-│   ├── version.py              # Version metadata (v4.3.1) & dual-mode self-update (with Linux --break-system-packages)
+│   ├── version.py              # Version metadata (v4.4.0) & dual-mode self-update (with Linux --break-system-packages)
 │   ├── cli.py                  # Per-mode CLI parsers, ANSI-aligned help screens & dispatcher
-│   ├── config.py               # Wordlist, pattern & cross-install Wordlists/ resolution
+│   ├── config.py               # Wordlist, quick preset, pattern & cross-install Wordlists/ resolution
 │   ├── wordlist_picker.py      # Bundled wordlist browser & loxs-inspired CLI selector
-│   ├── constants.py            # Defaults, signatures, smart-skip rules & probe/bypass lists
+│   ├── constants.py            # Defaults, categorized KNOWN_PATHS, sitemap names & signatures
 │   ├── output.py               # Banner, ANSI-aware help formatter, ScanResult & JSONL/CSV/JSON exports
 │   ├── exceptions.py           # Typed configuration, dependency & connection errors
 │   ├── core/
-│   │   ├── url_utils.py        # Canonical URL normalization, resolution & context expansion
+│   │   ├── url_utils.py        # Canonical URL normalization, multi-base robots/sitemap & context expansion
 │   │   ├── deduplication.py    # Thread-safe endpoint, parse, report & redirect loop registry
 │   │   ├── rate_limiter.py     # Global rate limiting, 429/503 Retry-After & timeout backoff
 │   │   ├── http_client.py      # Thread-local sessions, pause/cancel hooks & bounded reads
-│   │   ├── response_analyzer.py# Multi-probe soft-404/wildcard calibration & 40+ secret patterns
+│   │   ├── response_analyzer.py# Multi-probe soft-404/wildcard calibration & WP detection
+│   │   ├── secrets.py          # Enhanced passive secrets, Firebase, AES key/IV, Base64 & location-aware dedup
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
-│       ├── dir/                # scanner, recursion, crawler, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
+│       ├── dir/                # scanner, recursion, crawler, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
 │       ├── subdomain.py        # DNS subdomain enumeration
 │       ├── vhost.py            # Virtual host discovery
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer
@@ -495,6 +519,6 @@ For **authorized security testing only**. Ensure you have explicit written permi
 ---
 
 <div align="center">
-<i>PathPlunderer v4.3.1 · by Victor Azariah</i><br/>
+<i>PathPlunderer v4.4.0 · by Victor Azariah</i><br/>
 <i>Inspired by gobuster · feroxbuster · loxs · cloud_enum · lazys3 · SecLists</i>
 </div>

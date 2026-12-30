@@ -229,9 +229,14 @@ def test_pip_install_runs_from_unrelated_directory_without_w(make_server, tmp_pa
 def test_tab_suggestions_yield_all_bundled_wordlists_and_paths():
     suggestions = build_wordlist_suggestions("dir")
     assert len(suggestions) >= 70
-    # Mode-recommended lists appear first on Tab
+    # Mode-recommended lists appear first on Tab (small.txt removed, raft-medium included)
     assert suggestions[0][0] == "common.txt"
     assert "recommended" in suggestions[0][1]
+    dir_rec_names = [name for name, meta in suggestions if meta.startswith("recommended · ")]
+    assert "small.txt" not in dir_rec_names
+    assert "raft-medium-directories.txt" in dir_rec_names
+    assert "raft-medium-files.txt" in dir_rec_names
+    assert "raft-medium-words.txt" in dir_rec_names
 
     # Empty Tab gives ALL bundled wordlists; menu shortcut digits don't pop up unsolicited while typing
     tab_all = _iter_matching_suggestions("", suggestions, explicit_tab=True, suppress_shortcuts=True)

@@ -197,6 +197,72 @@ def load_wordlist(
     return words
 
 
+def resolve_quick_wordlists(root: Optional[Path] = None) -> List[Path]:
+    """Return deduplicated existing bundled wordlists for ``--cw quick`` (medium RAFT only, no small.txt)."""
+    from .constants import QUICK_WORDLISTS
+
+    wl_dir = find_wordlists_dir(root)
+    if not wl_dir.is_dir():
+        return []
+    resolved: List[Path] = []
+    seen: set[str] = set()
+    for name in QUICK_WORDLISTS:
+        if name.lower() == "small.txt":
+            continue
+        cand = wl_dir / name
+        if not cand.is_file():
+            target_low = name.lower()
+            cand_match = next(
+                (item for item in wl_dir.iterdir() if item.is_file() and item.name.lower() == target_low),
+                None,
+            )
+            if cand_match is None:
+                continue
+            cand = cand_match
+        key = str(cand.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            resolved.append(cand)
+    return resolved
+
+
+def load_quick_wordlist(
+    root: Optional[Path] = None,
+    *,
+    offset: int = 0,
+    pattern_file: Optional[str] = None,
+) -> tuple[List[str], List[Path]]:
+    """Load and deduplicate entries from the ``--cw quick`` RAFT-medium wordlists."""
+    paths = resolve_quick_wordlists(root)
+    if not paths:
+        raise FileNotFoundError(
+            "Quick RAFT-medium wordlists not found in bundled Wordlists directory."
+        )
+    combined: List[str] = []
+    seen: set[str] = set()
+    for p in paths:
+        for entry in load_wordlist(str(p), allow_stdin=False):
+            if entry not in seen:
+                seen.add(entry)
+                combined.append(entry)
+    if offset and offset > 0:
+        combined = combined[offset:]
+    if pattern_file:
+        pf = Path(normalize_cli_path(pattern_file) or pattern_file).expanduser()
+        if not pf.is_file():
+            raise FileNotFoundError(f"Pattern file not found: {pattern_file}")
+        pats = [l.strip() for l in pf.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
+        if pats:
+            for word in list(combined):
+                if "{PATTERN}" in word:
+                    for pat in pats:
+                        sub = word.replace("{PATTERN}", pat)
+                        if sub not in seen:
+                            seen.add(sub)
+                            combined.append(sub)
+    return combined, paths
+
+
 def load_cloud_mutations_default(root: Optional[Path] = None) -> List[str]:
     """Load built-in cloud mutations file from Wordlists/ if available."""
     from .constants import CLOUD_MUTATIONS_DEFAULT

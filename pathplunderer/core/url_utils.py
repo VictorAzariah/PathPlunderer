@@ -155,6 +155,20 @@ def canonical_dir_url(url: str, *, case_sensitive: bool = False) -> str:
     )
 
 
+def target_base_dir_url(url: str, *, case_sensitive: bool = False) -> str:
+    """Return base-directory URL for a target URL, stripping a trailing filename when present."""
+    parsed = urlparse((url or "").strip())
+    scheme = (parsed.scheme or "http").lower()
+    netloc = build_netloc(parsed)
+    raw_path = parsed.path or "/"
+    if not raw_path.endswith("/"):
+        last_seg = raw_path.rsplit("/", 1)[-1]
+        if "." in last_seg and not last_seg.startswith("."):
+            raw_path = raw_path.rsplit("/", 1)[0] + "/"
+    path = normalize_path(raw_path, case_sensitive=case_sensitive, trailing_slash="ensure")
+    return urlunparse((scheme, netloc, path, "", "", ""))
+
+
 def are_equivalent_urls(
     url_a: str,
     url_b: str,
@@ -375,6 +389,119 @@ def expand_url_with_context_paths(
             results.append((candidate_url, ctx_norm.rstrip("/") or "/"))
 
     return results
+
+
+def expand_discovery_url(
+    raw_ref: str,
+    source_url: str,
+    *,
+    target_url: str,
+    given_url: Optional[str] = None,
+    case_sensitive: bool = False,
+    same_origin_only: bool = True,
+) -> List[Tuple[str, str]]:
+    """Resolve a path from robots.txt or a sitemap against origin, given URL, and base-directory URL.
+
+    For absolute or protocol-relative URLs (``http://``, ``https://``, ``//``),
+    returns only the resolved URL with label ``"source"``. For relative or
+    root-relative paths (e.g. ``/page`` or ``page``), resolves them against
+    the user-given URL, target base-directory URL (stripping trailing filename
+    when applicable), and the origin root URL, deduplicating candidates and
+    avoiding double-prefixing existing subpaths.
+    """
+    cleaned = (raw_ref or "").strip()
+    if not cleaned:
+        return []
+
+    resolved = resolve_url(source_url, cleaned)
+    if not resolved:
+        return []
+    if same_origin_only and not same_origin(resolved, target_url):
+        return []
+
+    if cleaned.lower().startswith(("http://", "https://", "//")):
+        return [(resolved, "source")]
+
+    roots: List[Tuple[str, str]] = []
+    seen_roots: set[str] = set()
+    candidates = [
+        (target_base_dir_url(given_url, case_sensitive=True) if given_url else "", "target"),
+        (target_base_dir_url(target_url, case_sensitive=True), "target"),
+        (origin_url(target_url) + "/", "base"),
+    ]
+    for candidate_root, label in candidates:
+        if not candidate_root:
+            continue
+        norm_root = canonical_dir_url(candidate_root, case_sensitive=True)
+        root_key = canonical_dir_url(candidate_root, case_sensitive=case_sensitive)
+        if root_key in seen_roots:
+            continue
+        seen_roots.add(root_key)
+        roots.append((norm_root, label))
+
+    ref_no_frag = cleaned.split("#", 1)[0]
+    if "?" in ref_no_frag:
+        ref_path, ref_query = ref_no_frag.split("?", 1)
+    else:
+        ref_path, ref_query = ref_no_frag, ""
+    rel_path = normalize_path(ref_path or "/", case_sensitive=True, trailing_slash="preserve")
+    rel_path_cmp = rel_path if case_sensitive else rel_path.lower()
+
+    results: List[Tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for root_url, label in roots:
+        parsed_root = urlparse(root_url)
+        root_dir = normalize_path(parsed_root.path or "/", case_sensitive=True, trailing_slash="ensure")
+        root_dir_cmp = root_dir if case_sensitive else root_dir.lower()
+        root_no_slash_cmp = root_dir_cmp.rstrip("/") or "/"
+
+        if root_dir == "/":
+            combined_path = rel_path
+        elif rel_path_cmp == root_no_slash_cmp or rel_path_cmp.startswith(root_dir_cmp):
+            combined_path = rel_path
+        else:
+            combined_path = normalize_path(
+                root_dir.rstrip("/") + "/" + rel_path.lstrip("/"),
+                case_sensitive=True,
+                trailing_slash="preserve",
+            )
+
+        candidate_url = urlunparse((
+            parsed_root.scheme.lower() or "http",
+            build_netloc(parsed_root),
+            combined_path,
+            "",
+            ref_query,
+            "",
+        ))
+        if same_origin_only and not same_origin(candidate_url, target_url):
+            continue
+        key = canonicalize_url(candidate_url, case_sensitive=case_sensitive, trailing_slash="preserve")
+        if key not in seen_keys:
+            seen_keys.add(key)
+            results.append((candidate_url, label))
+
+    return results
+
+
+def expand_robots_url(
+    raw_ref: str,
+    robots_url: str,
+    *,
+    target_url: str,
+    given_url: Optional[str] = None,
+    case_sensitive: bool = False,
+    same_origin_only: bool = True,
+) -> List[Tuple[str, str]]:
+    """Backwards-compatible wrapper around :func:`expand_discovery_url` for robots.txt paths."""
+    return expand_discovery_url(
+        raw_ref,
+        robots_url,
+        target_url=target_url,
+        given_url=given_url,
+        case_sensitive=case_sensitive,
+        same_origin_only=same_origin_only,
+    )
 
 
 def url_extension(url: str) -> str:

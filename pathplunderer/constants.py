@@ -7,7 +7,9 @@ from typing import Dict, List, Tuple
 
 IS_WINDOWS: bool = platform.system() == "Windows"
 
-DEFAULT_STATUS_CODES: List[int] = [200, 204, 301, 302, 307, 401, 403]
+DEFAULT_STATUS_CODES: List[int] = (
+    list(range(200, 300)) + list(range(300, 400)) + [401, 403] + list(range(500, 600))
+)
 DEFAULT_BLACKLIST: List[int] = [404]
 ALL_METHODS: List[str] = ["GET", "POST", "HEAD", "PUT", "OPTIONS", "PATCH", "TRACE", "DEBUG"]
 
@@ -23,6 +25,17 @@ DEFAULT_MAX_CRAWL_PAGES: int = 500
 DEFAULT_MAX_CRAWL_REQUESTS: int = 2000
 DEFAULT_MAX_REDIRECTS: int = 5
 DEFAULT_MAX_RETRY_AFTER: float = 30.0
+DEFAULT_MAX_SITEMAP_DEPTH: int = 5
+DEFAULT_MAX_SITEMAP_BYTES: int = 5 * 1024 * 1024
+DEFAULT_MAX_SOURCEMAP_BYTES: int = 10 * 1024 * 1024
+DEFAULT_MAX_PROBE_DIRS: int = 100
+
+# Quick custom-wordlist preset (--cw quick): medium RAFT lists only (no small.txt, no duplicates)
+QUICK_WORDLISTS: Tuple[str, ...] = (
+    "raft-medium-directories.txt",
+    "raft-medium-files.txt",
+    "raft-medium-words.txt",
+)
 
 AUTOTHROTTLE_WARMUP: int = 200
 AUTOTHROTTLE_WINDOW: int = 100
@@ -67,13 +80,18 @@ CRAWLABLE_CONTENT_TYPES: Tuple[str, ...] = (
     "application/javascript",
     "text/javascript",
     "application/json",
+    "text/css",
     "text/plain",
 )
 
+ASSET_EXTS: frozenset[str] = frozenset({
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".map", ".json", ".css",
+})
+
 CRAWL_PARSE_EXTS: frozenset[str] = frozenset({
     ".html", ".htm", ".xhtml", ".shtml",
-    ".js", ".mjs", ".jsx", ".ts", ".tsx",
-    ".json", ".jsonc", ".json5",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+    ".json", ".jsonc", ".json5", ".map", ".css",
     ".xml", ".rss", ".atom",
     ".txt", ".md",
     ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".config",
@@ -108,7 +126,7 @@ CRAWL_SENSITIVE_EXTS: frozenset[str] = frozenset({
 CRAWL_JUNK_EXTS: frozenset[str] = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp",
     ".tiff", ".tif", ".avif", ".heic", ".raw",
-    ".css", ".less", ".scss", ".sass",
+    ".less", ".scss", ".sass",
     ".woff", ".woff2", ".ttf", ".eot", ".otf",
     ".mp4", ".mp3", ".avi", ".mov", ".mkv", ".webm", ".ogg", ".wav",
     ".flac", ".aac", ".m4a", ".m4v",
@@ -119,9 +137,10 @@ CRAWL_JUNK_EXTS: frozenset[str] = frozenset({
 KNOWN_FILE_EXTS: frozenset[str] = (
     CRAWL_JUNK_EXTS
     | CRAWL_SENSITIVE_EXTS
+    | ASSET_EXTS
     | frozenset({
-        ".html", ".htm", ".xhtml", ".shtml", ".js", ".mjs", ".jsx", ".ts", ".tsx",
-        ".json", ".jsonc", ".json5", ".xml", ".rss", ".atom", ".txt", ".md",
+        ".html", ".htm", ".xhtml", ".shtml", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+        ".json", ".jsonc", ".json5", ".map", ".css", ".xml", ".rss", ".atom", ".txt", ".md",
         ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".config", ".env",
         ".properties", ".php", ".asp", ".aspx", ".jsp", ".do", ".action",
         ".py", ".rb", ".pl", ".cgi", ".cfm", ".wasm", ".sh",
@@ -180,7 +199,9 @@ SECRET_PATTERNS: Dict[str, str] = {
     "AWS Secret Key": r"(?i)aws[_\-\s\.]{0,4}secret[_\-\s\.]{0,4}(?:access[_\-\s\.]{0,4})?key[_\-\s\.\"':=]{0,5}([A-Za-z0-9/+=]{40})",
     "AWS Session Token": r"(?i)(?:aws[_\-\s\.]{0,4})?session[_\-\s\.]{0,4}token[_\-\s\.\"':=]{0,5}([A-Za-z0-9/+=]{200,})",
     "GCP API Key": r"AIza[0-9A-Za-z\-_]{35}",
-    "GCP Service Account": r'"type":\s*"service_account"',
+    "Google OAuth Client Secret": r"GOCSPX-[0-9A-Za-z\-_]{28}",
+    "GCP Service Account": r'"type"\s*:\s*"service_account"',
+    "Firebase Server Key": r"AAAA[A-Za-z0-9_\-]{7}:[A-Za-z0-9_\-]{140}",
     "Azure Storage Key": r"(?i)(?:DefaultEndpointsProtocol|AccountKey)[^\n]{0,200}",
     "Azure SAS Token": r"(?i)sig=[A-Za-z0-9%/+]{43,}={0,2}",
     "GitHub Token": r"(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{36,}",
@@ -196,8 +217,9 @@ SECRET_PATTERNS: Dict[str, str] = {
     "PyPI Token": r"pypi-[A-Za-z0-9\-_]{40,}",
     "Heroku API Key": r"(?i)heroku[^\n]{0,20}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     "JWT Token": r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-    "RSA Private Key": r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+    "RSA Private Key": r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----",
     "PGP Private Key": r"-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "Certificate": r"-----BEGIN CERTIFICATE-----",
     "Generic Password": r'(?i)(?:password|passwd|pwd|secret|pass)[_\-\s\.\"\'`:=]{1,5}([^\s"\'<>{}\[\]]{8,64})',
     "Generic API Key": r'(?i)(?:api[_\-]?key|apikey|access[_\-]?key|auth[_\-]?token)[_\-\s\.\"\'`:=]{1,5}([A-Za-z0-9\-_\.]{16,64})',
     "MongoDB URI": r"mongodb(?:\+srv)?://[^\s\"'<>]{10,}",
@@ -299,49 +321,99 @@ BYPASS_HEADERS: List[Dict[str, str]] = [
 ]
 
 PROBE_EXTS: set[str] = {
-    ".js", ".jsx", ".ts", ".mjs", ".json", ".jsonc", ".json5",
-    ".env", ".config", ".config.js", ".yml", ".yaml", ".xml",
-    ".toml", ".ini", ".cfg", ".graphql", ".gql", ".wasm", ".map",
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".jsonc", ".json5",
+    ".css", ".env", ".config", ".config.js", ".yml", ".yaml", ".xml",
+    ".toml", ".ini", ".cfg", ".conf", ".properties", ".graphql", ".gql", ".wasm", ".map",
 }
 
-KNOWN_PATHS: List[str] = [
-    "/app.js", "/main.js", "/bundle.js", "/index.js", "/app.min.js",
-    "/static/js/main.js", "/static/js/bundle.js", "/assets/js/app.js",
-    "/dist/app.js", "/dist/bundle.js", "/build/static/js/main.js",
-    "/api", "/api/v1", "/api/v2", "/graphql", "/graphiql",
-    "/swagger.json", "/swagger.yaml", "/openapi.json", "/openapi.yaml",
-    "/api-docs", "/api/docs", "/api/schema",
-    "/.env", "/.env.local", "/.env.production", "/.env.development",
-    "/.env.example", "/.env.backup", "/.env.bak",
-    "/.git/config", "/.git/HEAD", "/.git/COMMIT_EDITMSG",
-    "/.gitignore", "/.npmrc", "/.yarnrc", "/.dockerignore",
-    "/Dockerfile", "/docker-compose.yml", "/docker-compose.yaml",
-    "/config.js", "/config.json", "/config.yaml", "/config.yml",
-    "/settings.js", "/settings.json", "/app.config.js",
-    "/webpack.config.js", "/vite.config.js", "/next.config.js",
-    "/package.json", "/package-lock.json", "/yarn.lock",
-    "/composer.json", "/requirements.txt", "/Pipfile",
-    "/web.config", "/server.xml", "/application.properties",
-    "/app.js.map", "/main.js.map", "/bundle.js.map",
-    "/robots.txt", "/sitemap.xml", "/sitemap_index.xml",
-    "/server-status", "/server-info", "/_profiler", "/__debug__",
-    "/debug/pprof", "/metrics", "/health", "/healthz", "/ready",
-    "/status", "/version", "/info", "/ping",
-    "/wp-config.php", "/wp-login.php", "/wp-json/wp/v2/users",
-    "/xmlrpc.php", "/readme.html", "/license.txt",
-    "/phpinfo.php", "/info.php", "/test.php",
-    "/backup.zip", "/backup.tar.gz", "/backup.sql",
-    "/dump.sql", "/database.sql", "/db.sql",
-    "/.aws/credentials", "/.ssh/id_rsa", "/.ssh/authorized_keys",
-    "/actuator", "/actuator/health", "/actuator/env", "/actuator/beans",
-    "/actuator/mappings", "/actuator/logfile",
-    "/.well-known/security.txt", "/.well-known/openid-configuration",
-    "/crossdomain.xml", "/clientaccesspolicy.xml",
-    "/trace.axd", "/elmah.axd", "/WebResource.axd",
-    "/__webpack_hmr", "/_next/static", "/static/",
-    "/console", "/manager", "/manager/html", "/jmx-console",
-    "/phpMyAdmin", "/phpmyadmin", "/pma", "/adminer.php",
-]
+AUTO_SITEMAP_FILENAMES: Tuple[str, ...] = (
+    "sitemap.xml",
+    "sitemap_index.xml",
+    "sitemap-index.xml",
+    "sitemapindex.xml",
+    "sitemaps.xml",
+    "sitemap1.xml",
+    "sitemap.xml.gz",
+    "sitemap_index.xml.gz",
+    "sitemap-index.xml.gz",
+    "sitemap.txt",
+    "sitemap.html",
+    "sitemap",
+    "wp-sitemap.xml",
+    "post-sitemap.xml",
+    "page-sitemap.xml",
+    "news-sitemap.xml",
+    "sitemap/sitemap.xml",
+)
+
+KNOWN_PATHS_BY_CATEGORY: Dict[str, Tuple[str, ...]] = {
+    "env_and_config": (
+        "/.env", "/.env.local", "/.env.dev", "/.env.development",
+        "/.env.staging", "/.env.production", "/.env.bak", "/.env.backup",
+        "/.env.old", "/.env.example",
+        "/env.js", "/config.js", "/config.json", "/config.yaml", "/config.yml",
+        "/config.php", "/config.php.bak",
+        "/settings.js", "/settings.json", "/app.config.js",
+        "/appsettings.json", "/appsettings.Development.json",
+        "/application.properties", "/application.yml",
+        "/credentials.json", "/firebase.json", "/service-account.json",
+        "/.aws/credentials", "/.ssh/id_rsa", "/.ssh/authorized_keys",
+        "/.kube/config", "/.docker/config.json",
+        "/.npmrc", "/.yarnrc", "/.netrc",
+        "/.htpasswd", "/.htaccess",
+    ),
+    "deployment_and_framework": (
+        "/Dockerfile", "/docker-compose.yml", "/.gitlab-ci.yml", "/Jenkinsfile",
+        "/web.config", "/WEB-INF/web.xml", "/server.xml", "/nginx.conf",
+        "/webpack.config.js", "/vite.config.js", "/next.config.js", "/tsconfig.json",
+        "/wp-config.php", "/wp-config.php.bak", "/wp-login.php",
+        "/package.json", "/composer.json", "/requirements.txt",
+    ),
+    "source_control": (
+        "/.git/config", "/.git/HEAD", "/.gitignore",
+        "/.svn/entries", "/.hg/hgrc", "/.DS_Store",
+    ),
+    "backups_and_archives": (
+        "/backup.zip", "/backup.tar.gz", "/backup.sql",
+        "/dump.sql", "/database.sql", "/db.sql",
+        "/site.zip", "/www.zip", "/db.sqlite3",
+        "/config.json.bak", "/web.config.bak", "/index.php.bak",
+    ),
+    "api_and_schema": (
+        "/api", "/api/v1", "/api/v2", "/graphql", "/graphiql",
+        "/swagger.json", "/swagger.yaml", "/swagger-ui.html",
+        "/openapi.json", "/openapi.yaml",
+        "/api-docs", "/api/docs", "/api/schema", "/v2/api-docs", "/v3/api-docs",
+    ),
+    "debug_and_diagnostics": (
+        "/server-status", "/server-info", "/_profiler", "/__debug__",
+        "/debug/pprof", "/metrics", "/health", "/healthz", "/status", "/version",
+        "/actuator", "/actuator/health", "/actuator/env", "/actuator/mappings", "/actuator/logfile",
+        "/trace.axd", "/elmah.axd",
+        "/phpinfo.php", "/info.php",
+        "/error.log", "/access.log", "/debug.log",
+        "/console", "/manager/html", "/jmx-console", "/adminer.php",
+    ),
+    "app_metadata": (
+        "/robots.txt", "/sitemap.xml", "/sitemap_index.xml",
+        "/.well-known/security.txt", "/.well-known/openid-configuration",
+        "/.well-known/assetlinks.json",
+        "/manifest.json", "/crossdomain.xml", "/clientaccesspolicy.xml",
+        "/wp-json/wp/v2/users", "/xmlrpc.php", "/readme.html",
+        "/app.js", "/main.js", "/bundle.js",
+        "/app.js.map", "/main.js.map", "/bundle.js.map",
+    ),
+}
+
+KNOWN_PATHS_CATEGORY_MAP: Dict[str, str] = {
+    path: cat
+    for cat, paths in KNOWN_PATHS_BY_CATEGORY.items()
+    for path in paths
+}
+
+KNOWN_PATHS: List[str] = list(
+    dict.fromkeys(path for paths in KNOWN_PATHS_BY_CATEGORY.values() for path in paths)
+)
 
 PARAM_WORDLIST_BUILTIN: List[str] = [
     "id", "page", "q", "query", "search", "s", "keyword", "k", "term", "t", "type",
