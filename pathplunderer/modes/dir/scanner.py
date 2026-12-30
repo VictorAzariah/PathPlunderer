@@ -376,11 +376,13 @@ class PathPlunderer:
 
         if data_json:
             self.data = data_json
-            self.headers_raw = (headers + ",Content-Type: application/json").lstrip(",")
+            if "content-type" not in headers.lower():
+                self.headers_raw = (headers + ",Content-Type: application/json").lstrip(",")
             self.methods = "POST"
         elif data_urlencoded:
             self.data = data_urlencoded
-            self.headers_raw = (headers + ",Content-Type: application/x-www-form-urlencoded").lstrip(",")
+            if "content-type" not in headers.lower():
+                self.headers_raw = (headers + ",Content-Type: application/x-www-form-urlencoded").lstrip(",")
             self.methods = "POST"
 
         # ── State & subsystems ──
@@ -1299,7 +1301,12 @@ class PathPlunderer:
         self.registry.restore_state(data.get("registry", {}))
         self.recursion_manager.restore_state(data.get("recursion", {}))
         for item in data.get("results", []):
-            self.results.append(ScanResult(**item))
+            sr = ScanResult(**item)
+            dk = self._result_dedup_key(sr)
+            if dk not in self._reported_output_keys:
+                self._reported_output_keys.add(dk)
+                self._reported_result_index[dk] = len(self.results)
+                self.results.append(sr)
         self.all_secrets.extend(data.get("all_secrets", []))
 
     def checkAndRun(self) -> List[ScanResult]:
@@ -2212,7 +2219,9 @@ class PathPlunderer:
             tqdm.write(f"{yel}  [!] {self._timeout_count} timeouts. Try --timeout {self.timeout*2} or --rate-limit 50{rst}")
         self._divider()
 
-        if self.logfile and self.output_json:
+        if self.output_json and not self.logfile:
+            tqdm.write(f"{yel}  [WARN] --json requires -o/--output; no JSON file written.{rst}")
+        elif self.logfile and self.output_json:
             json_path = re.sub(r"\.txt$", ".json", self.logfile) if self.logfile.endswith(".txt") else self.logfile + ".json"
             data = {
                 "meta": {

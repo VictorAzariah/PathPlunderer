@@ -136,7 +136,7 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-crawl", action="store_false", dest="crawl", default=True, help="Disable auto-crawl of discovered pages  (crawl is ON by default)")
     g.add_argument("--no-sourcemaps", action="store_false", dest="enable_sourcemaps", default=True, help="Disable source-map (.map / sourceMappingURL) discovery and inspection  (ON by default)")
     g.add_argument("--no-browser", action="store_false", dest="browser", default=True, help="Disable automatic headless Chromium/CDP browser Sources discovery  (ON by default)")
-    g.add_argument("--browser-assets", action="store_true", dest="browser_assets", default=False, help="Compatibility alias (browser Sources discovery is ON by default; use --no-browser to disable)")
+    g.add_argument("--browser-assets", action="store_true", dest="browser", help="Compatibility alias (browser Sources discovery is ON by default; use --no-browser to disable)")
     g.add_argument("--browser-settle", metavar="SEC", dest="browser_settle_time", type=float, default=DEFAULT_BROWSER_SETTLE_TIME, help=f"Settling wait after page load for dynamic chunks  (default: {DEFAULT_BROWSER_SETTLE_TIME}s)")
     g.add_argument("--browser-timeout", metavar="SEC", dest="browser_timeout", type=float, default=DEFAULT_BROWSER_NAV_TIMEOUT, help=f"Headless browser launch/navigation timeout  (default: {int(DEFAULT_BROWSER_NAV_TIMEOUT)}s)")
     g.add_argument("--max-browser-resources", metavar="N", dest="max_browser_resources", type=int, default=DEFAULT_MAX_BROWSER_RESOURCES, help=f"Max browser-collected resources per scan  (default: {DEFAULT_MAX_BROWSER_RESOURCES})")
@@ -682,7 +682,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 ef = Path(normalize_cli_path(args.exts_file) or args.exts_file)
                 if not ef.exists():
                     raise FileNotFoundError(f"Extension file not found: {args.exts_file}")
-                args.exts = lister(",".join(l.strip() for l in ef.read_text(encoding="utf-8").splitlines() if l.strip()))
+                args.exts = lister(",".join(l.strip() for l in ef.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")))
 
             _resolve_url_file(args, for_wordlist=False)
 
@@ -811,7 +811,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 max_sitemap_depth=args.max_sitemap_depth,
                 enable_sourcemaps=args.enable_sourcemaps,
                 browser=args.browser,
-                browser_assets=args.browser_assets,
+                browser_assets=False,
                 browser_settle_time=args.browser_settle_time,
                 browser_timeout=args.browser_timeout,
                 max_browser_resources=args.max_browser_resources,
