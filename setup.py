@@ -69,6 +69,7 @@ setup(
     install_requires=requirements,
     extras_require={
         "tui": ["prompt_toolkit>=3.0"],
+        "browser": ["playwright>=1.40"],
     },
     python_requires=">=3.8",
     entry_points={

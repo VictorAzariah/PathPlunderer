@@ -22,7 +22,11 @@ from ...constants import (
     AUTO_SITEMAP_FILENAMES,
     BACKUP_EXTS,
     DEFAULT_BLACKLIST,
+    DEFAULT_BROWSER_NAV_TIMEOUT,
+    DEFAULT_BROWSER_SETTLE_TIME,
     DEFAULT_DEPTH,
+    DEFAULT_MAX_BROWSER_RESOURCE_BYTES,
+    DEFAULT_MAX_BROWSER_RESOURCES,
     DEFAULT_MAX_CRAWL_PAGES,
     DEFAULT_MAX_CRAWL_REQUESTS,
     DEFAULT_MAX_PROBE_DIRS,
@@ -37,7 +41,7 @@ from ...constants import (
     USER_AGENT_LIST,
 )
 from ...core.deduplication import DeduplicationRegistry
-from ...core.http_client import HttpClient, create_session, detect_scheme
+from ...core.http_client import HttpClient, create_session, detect_scheme, parse_headers_string
 from ...core.rate_limiter import AdaptiveRequestController, RateLimiter
 from ...core.response_analyzer import (
     WildcardProfile,
@@ -45,7 +49,7 @@ from ...core.response_analyzer import (
     format_status_codes,
     lister,
 )
-from ...core.secrets import deduplicate_secrets, extract_secrets, redact_secret
+from ...core.secrets import deduplicate_secrets, extract_secrets, redact_secret, summarize_secrets
 from ...core.url_utils import (
     canonical_dir_url,
     canonicalize_url,
@@ -70,7 +74,12 @@ from ...output import (
     write_jsonl_results,
 )
 from ...version import VERSION
-from .asset_discovery import enumerate_browser_resources
+from .browser_sources import (
+    BrowserDiscoveryConfig,
+    BrowserDiscoveryReport,
+    BrowserResource,
+    discover_browser_sources,
+)
 from .crawler import CrawlTask, RecursiveCrawler
 from .directory_listing import (
     DirectoryListing,
@@ -197,7 +206,11 @@ class PathPlunderer:
         max_sitemap_depth: int = DEFAULT_MAX_SITEMAP_DEPTH,
         max_probe_dirs: int = DEFAULT_MAX_PROBE_DIRS,
         enable_sourcemaps: bool = True,
+        browser: bool = True,
         browser_assets: bool = False,
+        browser_settle_time: float = DEFAULT_BROWSER_SETTLE_TIME,
+        browser_timeout: float = DEFAULT_BROWSER_NAV_TIMEOUT,
+        max_browser_resources: int = DEFAULT_MAX_BROWSER_RESOURCES,
         quick_wordlist: bool = False,
         output_jsonl: Optional[str] = None,
         output_csv: Optional[str] = None,
@@ -307,7 +320,14 @@ class PathPlunderer:
         self.max_sitemap_depth = max(1, int(max_sitemap_depth))
         self.max_probe_dirs = max(1, int(max_probe_dirs))
         self.enable_sourcemaps = bool(enable_sourcemaps)
-        self.browser_assets = bool(browser_assets)
+        self.browser = bool(browser or browser_assets)
+        self.browser_assets = self.browser
+        self.browser_settle_time = max(0.0, float(browser_settle_time))
+        self.browser_timeout = max(1.0, float(browser_timeout))
+        self.max_browser_resources = max(1, int(max_browser_resources))
+        self.browser_report: Optional[BrowserDiscoveryReport] = None
+        self._browser_resource_index: Dict[str, BrowserResource] = {}
+        self._secret_provenance: Dict[str, Dict[str, Any]] = {}
         self.source_map_sources: List[str] = []
 
         self._stop = threading.Event()
@@ -1529,26 +1549,6 @@ class PathPlunderer:
                                 )
                         if cand.depth == 0:
                             base_key = self.registry.endpoint_key(base)
-                            if self.browser_assets:
-                                browser_urls = enumerate_browser_resources(
-                                    base,
-                                    timeout=max(10, self.timeout),
-                                    same_origin_only=True,
-                                    no_color=self.no_color,
-                                )
-                                for bu in browser_urls:
-                                    k_bu = self.registry.endpoint_key(bu)
-                                    if k_bu not in added_pf and k_bu != base_key:
-                                        added_pf.add(k_bu)
-                                        seed_tasks.append(
-                                            CrawlTask(
-                                                url=bu,
-                                                depth=0,
-                                                source_page=base,
-                                                discovery_source="browser_cdp",
-                                                note_tag="BROWSER",
-                                            )
-                                        )
                             for rs_url, rs_source in self._build_robots_sitemap_seeds():
                                 k_rs = self.registry.endpoint_key(rs_url)
                                 if k_rs not in added_pf and k_rs != base_key:
@@ -1586,6 +1586,137 @@ class PathPlunderer:
                 traceback.print_exc()
                 red = "" if self.no_color else Fore.RED
                 tqdm.write(f"{red}  [SCAN ERR] {exc}{rst}")
+
+        # PHASE 1b — Headless Browser Sources Discovery (ON by default; disable with --no-browser)
+        if self.browser and not self._stop.is_set():
+            br_cancel = self._interrupt.begin_scope("phase", "Browser Sources Discovery")
+            try:
+                tqdm.write(f"{cyn}\n  [BROWSER] Launching headless Sources discovery on {self.url}...{rst}")
+                hdr_dict = parse_headers_string(self.headers_raw, self.no_canon_hdrs)
+                if self.cookies_raw:
+                    hdr_dict["Cookie"] = "; ".join(
+                        part.strip() for part in self.cookies_raw.split(",") if "=" in part
+                    )
+                br_cfg = BrowserDiscoveryConfig(
+                    nav_timeout=self.browser_timeout,
+                    launch_timeout=min(max(10.0, self.browser_timeout), 20.0),
+                    resource_timeout=min(max(5.0, float(self.timeout)), 15.0),
+                    settle_time=self.browser_settle_time,
+                    max_resources=self.max_browser_resources,
+                    max_resource_bytes=min(
+                        max(self.resp_size_limit, DEFAULT_MAX_BROWSER_RESOURCE_BYTES)
+                        if self.resp_size_limit >= DEFAULT_MAX_BROWSER_RESOURCE_BYTES
+                        else self.resp_size_limit,
+                        DEFAULT_MAX_BROWSER_RESOURCE_BYTES,
+                    )
+                    if self.resp_size_limit > 0
+                    else DEFAULT_MAX_BROWSER_RESOURCE_BYTES,
+                    same_origin_only=True,
+                    respect_tls_insecure=self.insecure,
+                    extra_headers=hdr_dict or None,
+                    no_color=self.no_color,
+                    enable_sourcemaps=self.enable_sourcemaps,
+                    proxy_url=self.proxy_url,
+                    stop_event=self._stop,
+                    cancel_event=br_cancel,
+                )
+                br_report = discover_browser_sources(self.url, br_cfg)
+                self.browser_report = br_report
+
+                if br_report.status in ("completed", "partial"):
+                    for orig_src in br_report.original_sources:
+                        if orig_src not in self.source_map_sources:
+                            self.source_map_sources.append(orig_src)
+
+                    # Record browser-collected resources in main results & feed into secrets pipeline
+                    for bres in br_report.resources:
+                        self._browser_resource_index[bres.url] = bres
+                        if bres.downloaded and bres.body:
+                            with self._lock:
+                                self._crawl_page_bodies.append((bres.url, bres.body))
+                                if self.do_extract_secrets:
+                                    self._pending_secret_urls.append((bres.url, bres.body))
+                                    self._secret_provenance[bres.url] = {
+                                        "target_url": self.url,
+                                        "resource_url": bres.url,
+                                        "original_source_path": "",
+                                        "from_source_map": False,
+                                    }
+                        if bres.status_code in self.codes or (bres.status_code == 0 and bres.downloaded):
+                            if self.registry.try_claim_report(bres.url):
+                                sc_out = bres.status_code or 200
+                                note_parts = ["BROWSER", bres.origin_source.upper()]
+                                if bres.resource_type and bres.resource_type != "Other":
+                                    note_parts.append(bres.resource_type)
+                                self._record_and_print_result(
+                                    ScanResult(
+                                        url=bres.url,
+                                        status=sc_out,
+                                        size=bres.size_bytes,
+                                        lines=bres.body.count("\n") + 1 if bres.body.strip() else 0,
+                                        words=len(bres.body.split()) if bres.body.strip() else 0,
+                                        method="CDP",
+                                        note=" | ".join(note_parts),
+                                        content_type=bres.mime_type.split(";", 1)[0].strip(),
+                                        source_page=self.url,
+                                        discovery_source=f"browser_{bres.origin_source}",
+                                        tested=bres.downloaded,
+                                    ),
+                                    print_line=True,
+                                )
+
+                    # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) into secrets pipeline
+                    for sres in br_report.recovered_sources:
+                        self._browser_resource_index[sres.url] = sres
+                        if sres.downloaded and sres.body and self.do_extract_secrets:
+                            with self._lock:
+                                self._pending_secret_urls.append((sres.url, sres.body))
+                                self._secret_provenance[sres.url] = {
+                                    "target_url": self.url,
+                                    "resource_url": sres.parent_map_url or sres.url,
+                                    "original_source_path": sres.original_source_path,
+                                    "from_source_map": True,
+                                    "source_map_url": sres.parent_map_url,
+                                }
+                        if sres.origin_source == "source_map_http" and sres.downloaded:
+                            if self.registry.try_claim_report(sres.url):
+                                self._record_and_print_result(
+                                    ScanResult(
+                                        url=sres.url,
+                                        status=sres.status_code or 200,
+                                        size=sres.size_bytes,
+                                        lines=sres.body.count("\n") + 1 if sres.body.strip() else 0,
+                                        words=len(sres.body.split()) if sres.body.strip() else 0,
+                                        method="GET",
+                                        note=f"SOURCE-MAP | orig:{sres.original_source_path}",
+                                        source_page=sres.parent_map_url,
+                                        discovery_source="source_map_http",
+                                        tested=True,
+                                    ),
+                                    print_line=True,
+                                )
+
+                    # Record additional same-origin endpoints found inside browser scripts / source maps
+                    for ep_u in br_report.discovered_endpoints:
+                        self.registry.register_discovery(
+                            ep_u,
+                            source_page=self.url,
+                            discovery_source="browser_endpoint",
+                        )
+
+                    tqdm.write(
+                        f"{cyn}  [BROWSER] {br_report.engine}: "
+                        f"{br_report.resources_discovered} discovered, "
+                        f"{br_report.resources_retrieved} retrieved, "
+                        f"{br_report.js_sources} JS source(s), "
+                        f"{br_report.source_maps_found} source map(s), "
+                        f"{br_report.original_sources_found} original source(s).{rst}"
+                    )
+                else:
+                    tqdm.write(f"{yel}  [BROWSER] Status: {br_report.status} — continuing without browser results.{rst}")
+            finally:
+                self._interrupt.end_scope(br_cancel)
+                br_cancel.set()
 
         # PHASE 2 — Probe
         if self.probe and not self._stop.is_set():
@@ -1718,6 +1849,11 @@ class PathPlunderer:
         if self.do_extract_secrets and not self._stop.is_set():
             sec_cancel = self._interrupt.begin_scope("phase", "Secret Extraction")
             try:
+                def _mark_analyzed(src_url: str) -> None:
+                    br_res = self._browser_resource_index.get(src_url)
+                    if br_res is not None:
+                        br_res.analyzed = True
+
                 run_secrets_pass(
                     pending_secret_urls=self._pending_secret_urls,
                     all_secrets=self.all_secrets,
@@ -1726,6 +1862,9 @@ class PathPlunderer:
                     cancel_event=sec_cancel,
                     interrupt_poll=self._interrupt.poll,
                     on_log=self._log,
+                    secret_provenance=self._secret_provenance,
+                    on_analyzed=_mark_analyzed,
+                    target_url=self.url,
                 )
                 if not self._interrupt.is_aborted(sec_cancel):
                     cached_bodies: Dict[str, str] = {}
@@ -1843,8 +1982,8 @@ class PathPlunderer:
                 else "OFF",
             ),
             ("Crawl", "ON" if self.crawl else "OFF"),
-            ("Sourcemaps", "ON" if (self.crawl and self.enable_sourcemaps) else "OFF"),
-            ("Browser Assets", "ON (CDP/Playwright)" if self.browser_assets else "OFF"),
+            ("Sourcemaps", "ON" if ((self.crawl or self.browser) and self.enable_sourcemaps) else "OFF"),
+            ("Browser", f"ON (settle={self.browser_settle_time:.1f}s)" if self.browser else "OFF"),
             ("403 Bypass", "ON" if self.bypass_403 else "OFF"),
             ("Wayback", "ON" if (self.wayback or self.wayback_only) else "OFF"),
             ("Probe", "ON" if self.probe else "OFF"),
@@ -1892,6 +2031,29 @@ class PathPlunderer:
                     tqdm.write(f"  ║    {r.url}")
         tqdm.write(f"  ╚{'═'*13}╝")
 
+        if self.browser_report is not None:
+            br = self.browser_report
+            cyn_h = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+            tqdm.write(f"{cyn_h}\n  [Browser Discovery]{rst_all}")
+            tqdm.write(f"  Browser Engine          : {br.engine} ({br.status})")
+            tqdm.write(f"  Resources Discovered    : {br.resources_discovered}")
+            tqdm.write(f"  Resources Retrieved     : {br.resources_retrieved}")
+            tqdm.write(f"  JavaScript Sources      : {br.js_sources}")
+            tqdm.write(f"  Source Maps Found       : {br.source_maps_found}")
+            tqdm.write(f"  Source Maps Parsed      : {br.source_maps_parsed}")
+            tqdm.write(f"  Original Sources Found  : {br.original_sources_found}")
+            tqdm.write(f"  Resources Analyzed      : {br.resources_analyzed}")
+
+        sec_counts = summarize_secrets(self.all_secrets)
+        if self.do_extract_secrets and (sec_counts["total"] > 0 or self.browser_report is not None):
+            cyn_h = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+            tqdm.write(f"{cyn_h}\n  [Secrets Detection]{rst_all}")
+            tqdm.write(f"  API Keys                : {sec_counts['api_keys']}")
+            tqdm.write(f"  Potential Passwords     : {sec_counts['passwords']}")
+            tqdm.write(f"  AES Key/IV Findings     : {sec_counts['aes_findings']}")
+            tqdm.write(f"  Firebase Configurations : {sec_counts['firebase_configs']}")
+            tqdm.write(f"  Base64 Findings         : {sec_counts['base64_findings']}")
+
         if self.all_secrets:
             uniq_secrets = deduplicate_secrets(self.all_secrets)
             self.all_secrets = uniq_secrets
@@ -1908,7 +2070,8 @@ class PathPlunderer:
                 src_file = str(s.get("source_file") or s.get("url") or "")
                 line_no = s.get("line", 1)
                 tags = ", ".join(t for t in (conf, cls, method) if t)
-                tqdm.write(f"{red}    [{s['type']}] ({tags}) {preview[:120]}{rst}")
+                sm_tag = " [from source map]" if s.get("from_source_map") else ""
+                tqdm.write(f"{red}    [{s['type']}] ({tags}) {preview[:120]}{sm_tag}{rst}")
                 tqdm.write(f"{yel}      → {src_file}:{line_no}  ({s.get('url', '')}){rst}")
                 if s.get("decoded_preview"):
                     tqdm.write(f"{yel}      ↳ decoded match: {s['decoded_preview'][:100]}{rst}")
@@ -1916,7 +2079,7 @@ class PathPlunderer:
                     cc = s["crypto_context"]
                     cc_str = " ".join(f"{k}={v}" for k, v in cc.items() if k != "context_id")
                     tqdm.write(f"{yel}      ↳ crypto: {cc_str[:140]}{rst}")
-        if self.source_map_sources:
+        if self.source_map_sources and self.browser_report is None:
             cyn = "" if self.no_color else Fore.CYAN
             tqdm.write(f"{cyn}  [SOURCE-MAPS] Discovered {len(self.source_map_sources)} original source path(s) from .map files{rst}")
 
@@ -1941,6 +2104,28 @@ class PathPlunderer:
                 },
                 "results": [r.to_dict() for r in self.results],
                 "secrets": self.all_secrets,
+                "secrets_summary": sec_counts,
+                "browser_discovery": (
+                    {
+                        "engine": self.browser_report.engine,
+                        "status": self.browser_report.status,
+                        "error": self.browser_report.error,
+                        "resources_discovered": self.browser_report.resources_discovered,
+                        "resources_retrieved": self.browser_report.resources_retrieved,
+                        "js_sources": self.browser_report.js_sources,
+                        "source_maps_found": self.browser_report.source_maps_found,
+                        "source_maps_parsed": self.browser_report.source_maps_parsed,
+                        "original_sources_found": self.browser_report.original_sources_found,
+                        "original_sources": self.browser_report.original_sources,
+                        "resources_analyzed": self.browser_report.resources_analyzed,
+                        "cdp_scripts_enumerated": self.browser_report.cdp_scripts_enumerated,
+                        "cdp_scripts_retrieved": self.browser_report.cdp_scripts_retrieved,
+                        "worker_targets_count": self.browser_report.worker_targets_count,
+                        "frames_count": self.browser_report.frames_count,
+                    }
+                    if self.browser_report is not None
+                    else None
+                ),
             }
             Path(json_path).write_text(json.dumps(data, indent=2), encoding="utf-8")
             tqdm.write(f"{grn}  [JSON] Saved → {json_path}{rst}")

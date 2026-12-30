@@ -32,6 +32,17 @@ All notable changes to PathPlunderer are documented in this file.
   - Added automatic Source Map v3 & indexed source-map discovery/parsing (`//# sourceMappingURL=...`, `SourceMap`/`X-SourceMap` headers, inline `data:application/json;...;base64,...` maps; disable via `--no-sourcemaps`), feeding `sourcesContent` into the existing secrets detection engine with original source file paths and line numbers, and recording `sources` paths without blindly probing unserved `.ts` files.
   - Added opt-in `--browser-assets` resource enumeration using Playwright (when installed) or an isolated headless Chromium/Chrome/Edge instance via loopback CDP (strictly same-origin, zero new required dependencies).
 
+### Headless Browser Sources Discovery Enhancement (v4.4.0 — version unchanged)
+- **Default-ON Headless Browser Sources Discovery (`pathplunderer/modes/dir/browser_sources.py`)**:
+  - Automatically launches headless Chromium/Chrome/Edge (via optional Playwright + CDP session when installed, or built-in zero-dependency multiplexed RFC 6455 loopback CDP client) and collects loaded resources and parsed scripts using `Page.getResourceTree`, `Network.responseReceived`, `Network.getResponseBody`, `Page.getResourceContent`, `Debugger.scriptParsed`, `Debugger.getScriptSource`, and `Target.setAutoAttach` (supporting child iframes, Web Workers, and Service Workers).
+  - Enforces same-origin scope, launch/navigation/resource timeouts, configurable settling time (`--browser-settle`), resource count/size limits (`--max-browser-resources`), bounded concurrency, explicit lifecycle states (`discovered`, `downloaded`, `parsed`, `analyzed`), deterministic cleanup, and honest error messages when Playwright/Chromium is unavailable.
+  - Recovers source maps discovered via CDP metadata, HTTP headers, `//# sourceMappingURL=...`, and inline data URIs, extracting `sources` and `sourcesContent` (with safe same-origin HTTP fallback when `sourcesContent` is absent) and preserving full `from_source_map` / `original_source_path` / `file_extension` provenance.
+  - Automatically feeds all retrieved browser resources and recovered source-map files into the existing passive secrets engine (no extra enable flag; disable browser phase via `--no-browser`).
+  - Added dynamic `[Browser Discovery]` and `[Secrets Detection]` summary blocks (and `browser_discovery` / `secrets_summary` metadata in `--json` export).
+  - Added `--no-browser`, `--browser-settle`, `--browser-timeout`, and `--max-browser-resources` CLI flags (keeping `--browser-assets` as a compatibility alias).
+  - Added optional `browser` extra (`playwright>=1.40`) in `setup.py` without modifying mandatory `requirements.txt`.
+  - Added `tests/test_browser_sources.py` with unit tests and real headless Chromium/Edge CDP end-to-end validation.
+
 ### Testing
 - Added `tests/test_v44_enhancements.py` covering Google/Gemini/Maps & Firebase classification, password false-positive reduction, obfuscated CryptoJS AES key/IV correlation, Base64 inspection, location-aware duplicate handling, `--cw quick`, `robots.txt`/sitemap multi-base resolution & recursion depth cap, status-code consistency across crawl/probe, categorized `KNOWN_PATHS`, JS/TS/CSS/source-map `sourcesContent` inspection, and graceful `--browser-assets` handling.
 

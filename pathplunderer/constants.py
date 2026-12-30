@@ -30,6 +30,15 @@ DEFAULT_MAX_SITEMAP_BYTES: int = 5 * 1024 * 1024
 DEFAULT_MAX_SOURCEMAP_BYTES: int = 10 * 1024 * 1024
 DEFAULT_MAX_PROBE_DIRS: int = 100
 
+# Headless browser Sources discovery defaults
+DEFAULT_BROWSER_LAUNCH_TIMEOUT: float = 15.0
+DEFAULT_BROWSER_NAV_TIMEOUT: float = 20.0
+DEFAULT_BROWSER_RESOURCE_TIMEOUT: float = 8.0
+DEFAULT_BROWSER_SETTLE_TIME: float = 1.5
+DEFAULT_MAX_BROWSER_RESOURCES: int = 200
+DEFAULT_MAX_BROWSER_RESOURCE_BYTES: int = 2 * 1024 * 1024
+DEFAULT_BROWSER_CONCURRENCY: int = 6
+
 # Quick custom-wordlist preset (--cw quick): medium RAFT lists only (no small.txt, no duplicates)
 QUICK_WORDLISTS: Tuple[str, ...] = (
     "raft-medium-directories.txt",

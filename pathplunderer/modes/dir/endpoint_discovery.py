@@ -1014,10 +1014,13 @@ def run_secrets_pass(
     no_color: bool,
     stop_event: threading.Event,
     on_log: Optional[Callable[[str], None]] = None,
+    secret_provenance: Optional[Dict[str, Dict[str, Any]]] = None,
+    on_analyzed: Optional[Callable[[str], None]] = None,
+    target_url: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
     interrupt_poll: Optional[Callable[[], Any]] = None,
 ) -> int:
-    """Scan buffered responses for leaked secret patterns using location-aware deduplication."""
+    """Scan buffered responses and browser/source-map content using location-aware deduplication."""
     if not pending_secret_urls:
         return 0
     cyn = "" if no_color else Fore.CYAN
@@ -1037,8 +1040,23 @@ def run_secrets_pass(
             interrupt_poll()
         if stop_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
             break
-        src_file_hint = url.split(" -> ", 1)[1].strip() if " -> " in url else None
-        for s in extract_secrets(url, body, source_file=src_file_hint):
+        prov = (secret_provenance or {}).get(url, {})
+        src_file_hint = prov.get("original_source_path") or (
+            url.split(" -> ", 1)[1].strip() if " -> " in url else None
+        )
+        extracted = extract_secrets(
+            url,
+            body,
+            source_file=src_file_hint,
+            target_url=prov.get("target_url") or target_url,
+            resource_url=prov.get("resource_url"),
+            original_source_path=prov.get("original_source_path"),
+            from_source_map=prov.get("from_source_map"),
+            source_map_url=prov.get("source_map_url"),
+        )
+        if on_analyzed is not None:
+            on_analyzed(url)
+        for s in extracted:
             key = secret_dedup_key(s)
             if key in seen:
                 continue

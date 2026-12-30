@@ -46,6 +46,7 @@ def test_ctrl_c_skip_dir_moves_to_next_directory(make_server, tmp_path):
         return "s"
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=1,
@@ -95,6 +96,7 @@ def test_ctrl_c_stop_completely_aborts_and_saves_checkpoint(make_server, tmp_pat
     jsonl_file = tmp_path / "out.jsonl"
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=1,
@@ -141,6 +143,7 @@ def test_ctrl_c_continue_resumes_all_words_and_dirs(make_server, tmp_path):
     wl.write_text("w1\nw2\ntail_check\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -196,6 +199,7 @@ def test_ctrl_c_skip_dir_during_crawl_phase(make_server, tmp_path):
         return "s"
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=1,
@@ -238,6 +242,7 @@ def test_ctrl_c_skip_dir_during_crawl_phase(make_server, tmp_path):
     wl2 = tmp_path / "wl2.txt"
     wl2.write_text("nonexistent\n", encoding="utf-8")
     scanner2 = PathPlunderer(
+        browser=False,
         url=srv2.base_url,
         wordfile=str(wl2),
         threads=1,
@@ -279,6 +284,7 @@ def test_ctrl_c_skip_during_probe_phase(make_server, tmp_path):
         return "s"
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=1,

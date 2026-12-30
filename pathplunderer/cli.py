@@ -12,7 +12,10 @@ from urllib.parse import urlparse
 from .config import normalize_cli_path
 from .constants import (
     DEFAULT_BLACKLIST,
+    DEFAULT_BROWSER_NAV_TIMEOUT,
+    DEFAULT_BROWSER_SETTLE_TIME,
     DEFAULT_DEPTH,
+    DEFAULT_MAX_BROWSER_RESOURCES,
     DEFAULT_MAX_CRAWL_PAGES,
     DEFAULT_MAX_CRAWL_REQUESTS,
     DEFAULT_MAX_SITEMAP_DEPTH,
@@ -132,7 +135,11 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-redirect", action="store_true", dest="no_redirect", default=False, help="Use the provided URL as-is — ignore any redirect the server returns during calibration")
     g.add_argument("--no-crawl", action="store_false", dest="crawl", default=True, help="Disable auto-crawl of discovered pages  (crawl is ON by default)")
     g.add_argument("--no-sourcemaps", action="store_false", dest="enable_sourcemaps", default=True, help="Disable source-map (.map / sourceMappingURL) discovery and inspection  (ON by default)")
-    g.add_argument("--browser-assets", action="store_true", dest="browser_assets", default=False, help="Enumerate runtime-loaded JS/CSS/JSON/map resources via Playwright or local headless Chromium/Edge CDP (same-origin)")
+    g.add_argument("--no-browser", action="store_false", dest="browser", default=True, help="Disable automatic headless Chromium/CDP browser Sources discovery  (ON by default)")
+    g.add_argument("--browser-assets", action="store_true", dest="browser_assets", default=False, help="Compatibility alias (browser Sources discovery is ON by default; use --no-browser to disable)")
+    g.add_argument("--browser-settle", metavar="SEC", dest="browser_settle_time", type=float, default=DEFAULT_BROWSER_SETTLE_TIME, help=f"Settling wait after page load for dynamic chunks  (default: {DEFAULT_BROWSER_SETTLE_TIME}s)")
+    g.add_argument("--browser-timeout", metavar="SEC", dest="browser_timeout", type=float, default=DEFAULT_BROWSER_NAV_TIMEOUT, help=f"Headless browser launch/navigation timeout  (default: {int(DEFAULT_BROWSER_NAV_TIMEOUT)}s)")
+    g.add_argument("--max-browser-resources", metavar="N", dest="max_browser_resources", type=int, default=DEFAULT_MAX_BROWSER_RESOURCES, help=f"Max browser-collected resources per scan  (default: {DEFAULT_MAX_BROWSER_RESOURCES})")
     g.add_argument("--max-sitemap-depth", metavar="N", dest="max_sitemap_depth", type=int, default=DEFAULT_MAX_SITEMAP_DEPTH, help=f"Max recursive sitemap-index depth  (default: {DEFAULT_MAX_SITEMAP_DEPTH})")
     g.add_argument("--crawl-path", metavar="PATH", dest="crawl_paths", action="append", default=[], help="Additional path context for endpoints discovered through crawling. Can be specified multiple times (preserves original source-page context).")
     g.add_argument("--max-crawl-pages", metavar="N", dest="max_crawl_pages", type=int, default=DEFAULT_MAX_CRAWL_PAGES, help=f"Max pages processed per crawl phase  (default: {DEFAULT_MAX_CRAWL_PAGES})")
@@ -512,8 +519,11 @@ def _print_root_help(no_color: bool = False) -> None:
     tqdm.write(f"{cyn_b}  HIGHLIGHTS & CONTEXT OPTIONS (v{VERSION}){rst}")
     tqdm.write("    --cw quick               Load deduplicated RAFT-medium wordlists (excludes small.txt)")
     tqdm.write("    --no-probe / --no-secrets  Disable default-ON probing or passive secrets extraction")
+    tqdm.write("    --no-browser             Disable default-ON headless Chromium/CDP browser Sources discovery")
+    tqdm.write("    --browser-settle SEC     Settle wait after page load for dynamic chunks (default: 1.5s)")
+    tqdm.write("    --browser-timeout SEC    Browser launch/navigation timeout (default: 20s)")
+    tqdm.write("    --max-browser-resources N  Max browser-collected resources per scan (default: 200)")
     tqdm.write("    --no-sourcemaps          Disable default-ON .map source-map discovery & inspection")
-    tqdm.write("    --browser-assets         Enumerate runtime-loaded assets via Playwright / headless CDP")
     tqdm.write("    --crawl-path PATH        Additional path context for crawl-discovered endpoints (repeatable)")
     tqdm.write("    --probe-path PATH        Additional path context for probe-discovered endpoints (repeatable)")
     tqdm.write("    --case-sensitive-paths   Treat paths with different casing as distinct")
@@ -525,8 +535,8 @@ def _print_root_help(no_color: bool = False) -> None:
         ("dir", "-u https://example.com --probe-path /admin --probe-path /internal"),
         ("dir", "-u https://example.com --crawl-path /secure --probe-path /admin --case-sensitive-paths"),
         ("dir", "-u https://target.com --cw quick"),
-        ("dir", "-u https://target.com --browser-assets"),
-        ("dir", "-u https://target.com -w common.txt --no-probe --no-secrets --no-sourcemaps"),
+        ("dir", "-u https://target.com --browser-settle 3.0"),
+        ("dir", "-u https://target.com -w common.txt --no-browser --no-probe --no-secrets --no-sourcemaps"),
         ("dir", "-u https://target.com -w common.txt --param-mine"),
         ("dir", "-u https://target.com -w common.txt --bypass-403 --wayback"),
         ("subdomain", "--domain target.com -w subdomains.txt --resolver 8.8.8.8"),
@@ -648,6 +658,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             validate_positive_int("--timeout", args.timeout)
             validate_non_negative_int("--depth", args.depth)
             validate_positive_int("--max-sitemap-depth", args.max_sitemap_depth)
+            validate_non_negative_float("--browser-settle", args.browser_settle_time)
+            if args.browser_timeout <= 0:
+                raise ConfigError(f"--browser-timeout must be > 0 (got {args.browser_timeout})")
+            validate_positive_int("--max-browser-resources", args.max_browser_resources)
             validate_non_negative_int("--wordlist-offset", args.wordlist_offset)
             validate_non_negative_float("--delay", args.delay)
             validate_non_negative_float("--rate-limit", args.rate_limit)
@@ -796,7 +810,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                 max_crawl_requests=args.max_crawl_requests,
                 max_sitemap_depth=args.max_sitemap_depth,
                 enable_sourcemaps=args.enable_sourcemaps,
+                browser=args.browser,
                 browser_assets=args.browser_assets,
+                browser_settle_time=args.browser_settle_time,
+                browser_timeout=args.browser_timeout,
+                max_browser_resources=args.max_browser_resources,
                 quick_wordlist=quick_preset,
                 output_jsonl=args.output_jsonl,
                 output_csv=args.output_csv,

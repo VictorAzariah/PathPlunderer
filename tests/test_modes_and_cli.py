@@ -144,7 +144,7 @@ def test_dir_parser_all_options_and_aliases(tmp_path):
     assert default_args.probe is True
     assert default_args.extract_secrets is True
     assert default_args.enable_sourcemaps is True
-    assert default_args.browser_assets is False
+    assert default_args.browser is True
     assert default_args.choose_wordlist is None
     assert default_args.codes == DEFAULT_STATUS_CODES
     assert format_status_codes(DEFAULT_STATUS_CODES) == "200-399,401,403,500-599"
@@ -266,7 +266,8 @@ def test_help_and_version_output(capsys):
             assert "--case-sensitive-paths" in m_out
             assert "--debug-recursion" in m_out
             assert "--no-sourcemaps" in m_out
-            assert "--browser-assets" in m_out
+            assert "--no-browser" in m_out
+            assert "--browser-settle" in m_out
             assert "--cw" in m_out and "quick" in m_out
             assert "/secure" in m_out and "/admin" in m_out
 
@@ -305,6 +306,7 @@ def test_dir_mode_features_exports_and_soft404(make_server, tmp_path):
     state_file = tmp_path / "state.json"
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         exts="php",
@@ -354,12 +356,14 @@ def test_dir_mode_wildcard_soft404_filtering(make_server, tmp_path):
 
     # Without --force, wildcard aborts cleanly
     s_no_force = PathPlunderer(
+        browser=False,
         url=srv.base_url, wordfile=str(wl), force=False, quiet=True, no_progress=True, no_color=True
     )
     assert s_no_force.checkAndRun() == []
 
     # With --force, soft-404 fakes are suppressed while /real is preserved
     s_force = PathPlunderer(
+        browser=False,
         url=srv.base_url, wordfile=str(wl), force=True, crawl=False, quiet=True, no_progress=True, no_color=True
     )
     res = s_force.checkAndRun()
@@ -645,6 +649,7 @@ def test_dir_param_mine_robots_sitemap_and_wayback(make_server, tmp_path):
 
     # Test robots.txt + sitemap.xml + param_mine
     s1 = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -676,6 +681,7 @@ def test_dir_param_mine_robots_sitemap_and_wayback(make_server, tmp_path):
             SimpleNamespace(status_code=200, json=lambda: fake_cdx),
         ]
         s_wb = PathPlunderer(
+        browser=False,
             url=srv.base_url,
             wordfile=str(wl),
             wayback_only=True,
@@ -712,6 +718,7 @@ def test_default_status_codes_and_probe_defaults(make_server, tmp_path, capsys):
     wl.write_text("c201\nc206\nc303\nc308\nc401\nc403\nc418\nc500\nc502\nc503\nc599\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,

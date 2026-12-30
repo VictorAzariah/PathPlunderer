@@ -319,6 +319,7 @@ def test_js_ts_css_assets_and_sourcemap_sources_content(make_server, tmp_path):
     assert parse_sourcemap_json("x.map", "{malformed") is None
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,
@@ -363,6 +364,7 @@ def test_custom_status_filter_applies_to_crawl_and_probe(make_server, tmp_path):
     wl.write_text("unused\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         codes="200",
@@ -420,6 +422,7 @@ def test_sitemap_relative_paths_and_depth_cap(make_server, tmp_path):
     wl.write_text("unused\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl),
         threads=4,

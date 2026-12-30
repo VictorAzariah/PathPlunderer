@@ -34,6 +34,7 @@ def test_duplicate_heavy_wordlist_and_large_links(make_server, tmp_path):
     wl.write_text("\n".join(["dup"] * 25), encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,
@@ -68,6 +69,7 @@ def test_malformed_html_empty_responses_500_and_resp_limit(make_server, tmp_path
     wl.write_text("err500\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -89,6 +91,7 @@ def test_interrupted_scan_stops_cleanly(make_server, tmp_path):
     wl.write_text("a\nb\nc\nd\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         force=True,

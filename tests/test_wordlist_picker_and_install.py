@@ -72,6 +72,7 @@ def test_dir_default_common_works_from_empty_cwd_in_non_tty(make_server, tmp_pat
 
     # Even when stdin is non-TTY (e.g. Git Bash / subprocess), omitted -w uses common.txt
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=None,
         threads=4,

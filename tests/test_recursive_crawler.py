@@ -57,6 +57,7 @@ def test_recursive_crawler_discovers_nested_chain_and_stops_cycles(make_server, 
     wl.write_text("nonexistent\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,
@@ -101,6 +102,7 @@ def test_recursive_crawler_respects_depth_limit(make_server, tmp_path):
     wl.write_text("unused_xyz\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -142,6 +144,7 @@ def test_redirect_loop_and_429_retry_after(make_server, tmp_path):
     wl.write_text("none\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -235,6 +238,7 @@ def test_auto_robots_and_sitemap_included_in_crawl_results_with_dual_base(make_s
     wl.write_text("nonexistent_word\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl),
         threads=4,
@@ -300,6 +304,7 @@ def test_robots_in_subpath_and_wordlist_dedup_and_no_crawl(make_server, tmp_path
 
     # 1. With crawl enabled and robots.txt also in wordlist: requested once, both /app/page & /page found
     scanner = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl),
         threads=2,
@@ -321,6 +326,7 @@ def test_robots_in_subpath_and_wordlist_dedup_and_no_crawl(make_server, tmp_path
     wl2 = tmp_path / "w2.txt"
     wl2.write_text("other\n", encoding="utf-8")
     scanner_nc = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl2),
         threads=2,
@@ -365,6 +371,7 @@ def test_robots_nested_sitemap_index_works_with_depth_one(make_server, tmp_path)
     wl.write_text("unused\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -464,6 +471,7 @@ def test_detects_all_sitemap_possibilities(make_server, tmp_path):
     wl.write_text("unused\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=4,

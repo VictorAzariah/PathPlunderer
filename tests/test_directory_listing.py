@@ -58,6 +58,7 @@ def test_directory_listing_no_uncontrolled_crawling_by_default(make_server, tmp_
     wl.write_text("uploads\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -112,6 +113,7 @@ def test_list_dir_flag_checks_visible_entries(make_server, tmp_path):
     wl.write_text("uploads\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,

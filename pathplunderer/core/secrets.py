@@ -553,6 +553,19 @@ def _safe_b64_decode_bytes(token: str, max_bytes: int = 16384) -> Optional[bytes
     return raw
 
 
+def _derive_file_extension(path_or_url: str) -> str:
+    try:
+        path = urlparse(path_or_url).path.lower()
+    except Exception:
+        path = path_or_url.lower()
+    fname = path.rsplit("/", 1)[-1]
+    if "." in fname and not fname.startswith("."):
+        return "." + fname.rsplit(".", 1)[-1]
+    if fname.startswith(".") and fname.count(".") > 1:
+        return "." + fname.rsplit(".", 1)[-1]
+    return ""
+
+
 def _make_finding(
     *,
     secret_type: str,
@@ -570,17 +583,27 @@ def _make_finding(
 ) -> Dict[str, Any]:
     """Build a normalized, JSON-serializable, backwards-compatible finding dict."""
     val_out = value[:300]
+    from_sm = " -> " in url
+    resource_url = url.split(" -> ", 1)[0].strip() if from_sm else url
+    orig_path = source_file if from_sm else ""
+    file_ext = _derive_file_extension(orig_path or source_file or resource_url)
     rec: Dict[str, Any] = {
         "type": secret_type,
         "value": val_out,
         "redacted_value": redact_secret(val_out, classification),
         "url": url,
+        "resource_url": resource_url,
         "source_file": source_file,
+        "file_extension": file_ext,
         "line": max(1, int(line or 1)),
         "detection_method": detection_method,
         "confidence": confidence,
         "classification": classification,
     }
+    if orig_path:
+        rec["original_source_path"] = orig_path
+        rec["from_source_map"] = True
+        rec["source_map_url"] = resource_url
     if note:
         rec["note"] = note
     if encoded_value:
@@ -1409,6 +1432,37 @@ def _inspect_base64_candidates(
     return findings
 
 
+def summarize_secrets(secrets: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    """Compute dynamic category counts for the [Secrets Detection] summary block."""
+    deduped = deduplicate_secrets(secrets)
+    api_keys = 0
+    passwords = 0
+    aes_findings = 0
+    firebase_configs = 0
+    base64_findings = 0
+    for s in deduped:
+        s_type = str(s.get("type") or "")
+        s_cls = str(s.get("classification") or "")
+        if s_cls == "encoded_secret" or s_type.startswith("Base64 Encoded "):
+            base64_findings += 1
+        elif s_type in ("Hardcoded AES Key", "Hardcoded AES IV") or s.get("crypto_context"):
+            aes_findings += 1
+        elif "Firebase" in s_type:
+            firebase_configs += 1
+        elif s_type == "Hardcoded Password":
+            passwords += 1
+        elif s_cls == "api_key" or "API Key" in s_type:
+            api_keys += 1
+    return {
+        "total": len(deduped),
+        "api_keys": api_keys,
+        "passwords": passwords,
+        "aes_findings": aes_findings,
+        "firebase_configs": firebase_configs,
+        "base64_findings": base64_findings,
+    }
+
+
 def extract_secrets(
     url: str,
     body: str,
@@ -1416,19 +1470,39 @@ def extract_secrets(
     source_file: Optional[str] = None,
     base_line_offset: int = 0,
     allow_base64: bool = True,
+    target_url: Optional[str] = None,
+    resource_url: Optional[str] = None,
+    original_source_path: Optional[str] = None,
+    from_source_map: Optional[bool] = None,
+    source_map_url: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Scan response/source text for secrets, cloud configs, AES material, and Base64-encoded secrets.
 
     Always preserves exact source file, 1-based line numbers, detection method,
-    confidence, and classification. Deduplicates strictly by ``(source_file, line, value)``.
+    confidence, classification, and source-map provenance when supplied.
+    Deduplicates strictly by ``(source_file, line, value)``.
     """
     if not body:
         return []
-    resolved_file = _derive_source_file(url, source_file)
-    return _scan_text_core(
+    resolved_file = _derive_source_file(url, original_source_path or source_file)
+    findings = _scan_text_core(
         url,
         body,
         source_file=resolved_file,
         base_line_offset=base_line_offset,
         allow_base64=allow_base64,
     )
+    for f in findings:
+        if target_url:
+            f["target_url"] = target_url
+        if resource_url:
+            f["resource_url"] = resource_url
+        if original_source_path:
+            f["original_source_path"] = original_source_path
+            f["file_extension"] = _derive_file_extension(original_source_path)
+        if from_source_map is not None:
+            f["from_source_map"] = bool(from_source_map)
+        if source_map_url:
+            f["source_map_url"] = source_map_url
+            f["from_source_map"] = True
+    return findings

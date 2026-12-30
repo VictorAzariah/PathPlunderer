@@ -139,6 +139,7 @@ def test_save_and_resume_checkpoint(make_server, tmp_path):
     state_file = tmp_path / "ckpt.json"
 
     s1 = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         save_state_file=str(state_file),
@@ -154,6 +155,7 @@ def test_save_and_resume_checkpoint(make_server, tmp_path):
 
     # Resuming with same checkpoint should not re-request already completed endpoints
     s2 = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         resume_state_file=str(state_file),

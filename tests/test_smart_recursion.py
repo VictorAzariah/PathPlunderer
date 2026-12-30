@@ -116,6 +116,7 @@ def test_end_to_end_smart_recursion_mixed_case_and_override(make_server, tmp_pat
 
     # Default: case-insensitive deduplication -> only one recursive scan for /Admin/ (or /admin/)
     s1 = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,
@@ -136,6 +137,7 @@ def test_end_to_end_smart_recursion_mixed_case_and_override(make_server, tmp_pat
     # Case-sensitive override: scans all three variants independently
     srv.requests.clear()
     s2 = PathPlunderer(
+        browser=False,
         url=srv.base_url,
         wordfile=str(wl),
         threads=2,

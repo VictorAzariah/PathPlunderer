@@ -68,7 +68,12 @@ Most directory brute-forcers force an awkward trade-off: tools like **Gobuster**
 
 ### 3. Deeper Endpoint Discovery Without Context Flattening
 - **Live Queue-Based Recursive Crawler**: Discovers endpoints across HTML (`href`, `src`, `action`, `iframe`, `script`, `link`, `srcset`, `meta refresh`), JavaScript/TypeScript/CSS assets (`.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.map`, `.json`, `.css`, ES static/dynamic `import()`, CommonJS `require`, CSS `@import`/`url()`), **Source Map v3 & indexed `.map` files** (`//# sourceMappingURL=...`, `SourceMap` headers, inline `data:application/json;...;base64,...` maps — disable via `--no-sourcemaps`), automatic `robots.txt` checking, and `*sitemap*` discovery (XML/namespaced/CDATA, recursive `sitemapindex` capped by `--max-sitemap-depth`, gzipped `.xml.gz` / `sitemap_index.xml.gz`, plain-text, JSON, HTML sitemaps, `Link:` headers, and `<link rel="sitemap">`). Relative paths from both `robots.txt` and sitemaps (e.g. `/page`) are checked against the origin root, originally supplied target URL, and target base-directory URL without double-prefixing.
-- **Optional Runtime Browser Resource Enumeration (`--browser-assets`)**: Uses Playwright (if installed) or an isolated headless Chromium/Chrome/Edge instance via loopback Chrome DevTools Protocol (CDP) to collect same-origin runtime-loaded JS/CSS/JSON/map resources and feed them into the crawl + source-map + secrets pipeline. *(Note: performs automated resource enumeration only — it does not inspect an interactive user DevTools Sources panel UI.)*
+- **Automatic Headless Browser Sources Discovery (ON by default, disable via `--no-browser`)**: Automatically launches headless Chromium/Chrome/Edge (via optional Playwright + CDP session, or the built-in zero-dependency RFC 6455 loopback CDP client) to inspect loaded resources and parsed JavaScript without opening a browser or DevTools manually:
+  - Uses **`Page.getResourceTree`**, **`Network.responseReceived`**, **`Network.getResponseBody`**, **`Page.getResourceContent`**, **`Debugger.scriptParsed`**, **`Debugger.getScriptSource`**, and **`Target.setAutoAttach`** (capturing child iframes, Web Workers, and Service Workers where supported).
+  - Tracks separate lifecycle states per resource (`discovered`, `downloaded`, `parsed`, `analyzed`) and captures dynamically imported / lazy chunks during a configurable settling period (`--browser-settle`, default `1.5s`; `--browser-timeout`, default `20s`; `--max-browser-resources`, default `200`).
+  - Recovers source maps referenced via `Debugger.scriptParsed.sourceMapURL`, `SourceMap`/`X-SourceMap` headers, `//# sourceMappingURL=...`, and inline `data:application/json;...;base64,...` maps — extracting `sources` and `sourcesContent` (e.g. `.ts`, `.tsx`, `.js`, `.jsx`) with safe same-origin HTTP fallback when `sourcesContent` is absent.
+  - Feeds every retrieved browser resource and recovered source-map file automatically into the existing passive secrets engine (preserving `target_url`, `resource_url`, `original_source_path`, `file_extension`, `line`, `detection_method`, `confidence`, and `from_source_map` provenance).
+  - Strictly read-only/non-destructive (no form submissions or state-changing clicks) and scoped to same-origin by default. If neither Playwright nor a local Chromium/Chrome/Edge binary is installed, reports an explicit actionable error rather than silently claiming success. *(Automated CDP inspection — does not open an interactive DevTools Sources panel UI.)*
 - **Independent Multi-Path Contexts (`--crawl-path` & `--probe-path`)**: Preserves original source-page / target path context (never flattening everything to `/`) while letting you test additional base prefixes (e.g., `/secure`, `/portal`, `/admin`) independently across crawl and probe results.
 - **Multi-Probe Soft-404 & Wildcard Calibration**: Probes random file, trailing-slash directory, and extension targets before scanning, catching custom 404 templates, catch-all redirects, and dynamic error pages without hiding real endpoints.
 - **Adaptive Rate Control**: Understands `429`/`503` `Retry-After` headers and consecutive timeouts, scaling down and recovering gradually rather than flooding a struggling target.
@@ -103,7 +108,7 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 | **73 Bundled Wordlists** + **`loxs`-Style `Tab` Selector** (`-w ?` / `--cw`) | ✅ Auto-resolved anywhere | ❌ Manual paths | ⚠️ Minimal built-in | ❌ Manual paths | ❌ Manual paths |
 | **Smart Static-Skip** Recursion (`/images/`, `/css/`) | ✅ Default ON | ❌ Flat | ✅ Configurable | ❌ Flat | ⚠️ Filter-based |
 | **Case-Insensitive** Recursion Deduplication | ✅ Default + override | N/A | ⚠️ Exact | N/A | ⚠️ Exact |
-| Live Queue Recursive **HTML/JS/TS/CSS/SourceMap/Robots/Sitemap Crawler** | ✅ Built-in + `--browser-assets` | ❌ | ❌ | ❌ | ✅ Link extraction |
+| Live Queue Recursive **HTML/JS/TS/CSS/SourceMap/Robots/Sitemap Crawler** | ✅ Built-in + Default-ON Headless CDP | ❌ | ❌ | ❌ | ✅ Link extraction |
 | Independent `--crawl-path` & `--probe-path` Contexts | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Safe **Open Directory Listing** Parsing (No Request Storm) | ✅ Passive + `--list-dir` | ❌ | ❌ | ❌ | ❌ |
 | Built-in **403 Bypass** + **Param Miner** + **Secrets** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
@@ -183,7 +188,13 @@ pathplunderer -m dir -u https://target.com
 python -m pathplunderer -m dir -u https://target.com
 ```
 
-> **Dependencies:** `requests` · `colorama` · `tqdm` · `dnspython` · `urllib3` · `prompt_toolkit` (for `loxs`-style interactive `Tab` wordlist completion; optional UI packages degrade cleanly when absent).
+> **Dependencies:** `requests` · `colorama` · `tqdm` · `dnspython` · `urllib3` · `prompt_toolkit` (optional UI packages degrade cleanly when absent).
+>
+> **Headless Browser Sources Discovery Dependencies:** Zero extra Python packages are required when **Chromium / Google Chrome / Microsoft Edge** is already installed locally (uses PathPlunderer's built-in loopback CDP client). Alternatively, install optional **Playwright** support:
+> ```bash
+> pip install ".[browser]"        # or: pip install playwright
+> playwright install chromium
+> ```
 
 ### Keeping PathPlunderer Updated (`--update`)
 
@@ -265,27 +276,28 @@ Fixed-width columns displaying HTTP status, method, line/word/byte counts, URL, 
 | 2 | Dir Scan | Always | Concurrent wordlist × extension enumeration (`Wordlists/common.txt` by default) |
 | 3 | Rescans | `-g`, `-E`, `--links` | Re-scans discovered paths with harvested words or extensions |
 | 4 | Live Crawler | Always (off via `--no-crawl`) | Concurrent queue crawling HTML, JS/TS/CSS assets & imports, source maps (off via `--no-sourcemaps`), `robots.txt`, and `*sitemap*` files |
-| 5 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts |
-| 6 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
-| 7 | Param Miner | `--param-mine` | Mines hidden GET/POST/JSON parameters and `X-*` headers with reflection checks |
-| 8 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
-| 9 | Secrets | Always (off via `--no-secrets`) | Passive detection: cloud/API keys, Firebase config vs creds, AES key/IV, Base64, passwords/emails, source-map `sourcesContent` (location-aware dedup) |
-| 10 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
+| 5 | Browser Sources | Always (off via `--no-browser`) | Headless Chromium/Edge CDP (or Playwright) resource tree, parsed JS, dynamic chunks, workers/frames & source-map original source recovery |
+| 6 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts |
+| 7 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
+| 8 | Param Miner | `--param-mine` | Mines hidden GET/POST/JSON parameters and `X-*` headers with reflection checks |
+| 9 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
+| 10 | Secrets | Always (off via `--no-secrets`) | Passive detection: cloud/API keys, Firebase config vs creds, AES key/IV, Base64, passwords/emails, browser & source-map `sourcesContent` (location-aware dedup) |
+| 11 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
 
 #### Essential Examples
 
 ```bash
-# Quick default scan (smart recursion + live crawl + source maps + probe + secrets + common.txt)
+# Quick default scan (smart recursion + live crawl + headless browser Sources + source maps + probe + secrets + common.txt)
 pathplunderer -m dir -u https://target.com
 
 # Quick RAFT-medium preset (excludes small.txt, deduplicates entries)
 pathplunderer -m dir -u https://target.com --cw quick
 
-# Enumerate runtime browser-loaded JS/CSS/JSON/map resources (Playwright or local headless CDP)
-pathplunderer -m dir -u https://target.com --browser-assets
+# Tune headless browser settling wait, timeout, and resource limit for heavy SPAs
+pathplunderer -m dir -u https://target.com --browser-settle 3.0 --browser-timeout 30 --max-browser-resources 300
 
-# Disable default-ON probe, secrets, or source-map inspection
-pathplunderer -m dir -u https://target.com --no-probe --no-secrets --no-sourcemaps
+# Disable default-ON browser discovery, probe, secrets, or source-map inspection
+pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-sourcemaps
 
 # Custom status-code filter (overrides default 200-399,401,403,500-599 across dirbust, crawl & probe)
 pathplunderer -m dir -u https://target.com -s 200,301,403
@@ -467,7 +479,7 @@ PathPlunderer/
 │   │   ├── secrets.py          # Enhanced passive secrets, Firebase, AES key/IV, Base64 & location-aware dedup
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
-│       ├── dir/                # scanner, recursion, crawler, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
+│       ├── dir/                # scanner, recursion, crawler, browser_sources, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
 │       ├── subdomain.py        # DNS subdomain enumeration
 │       ├── vhost.py            # Virtual host discovery
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer

@@ -32,6 +32,7 @@ def test_crawl_path_and_probe_path_independence(make_server, tmp_path):
     wl.write_text("nonexistent_entry\n", encoding="utf-8")
 
     scanner = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl),
         threads=4,
@@ -90,6 +91,7 @@ def test_probe_runs_in_all_discovered_directories(make_server, tmp_path):
 
     # Probe is ON by default (no probe=True passed!)
     scanner = PathPlunderer(
+        browser=False,
         url=f"{srv.base_url}/app/",
         wordfile=str(wl),
         threads=4,
