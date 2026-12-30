@@ -219,13 +219,26 @@ _WEBCRYPTO_AES_RE = re.compile(
 # Explicit Base64 decoding calls
 _B64_CALL_RE = re.compile(
     r'(?:atob|b64decode|urlsafe_b64decode|base64_decode|FromBase64String|Base64\.parse|enc\.Base64\.parse)\s*\(\s*'
-    r'(?:"([A-Za-z0-9+/=_\-]{16,4096})"|\'([A-Za-z0-9+/=_\-]{16,4096})\')\s*\)'
+    r'(?:"([A-Za-z0-9+/=_\-]{8,4096})"|\'([A-Za-z0-9+/=_\-]{8,4096})\')\s*\)'
 )
 _BUFFER_B64_RE = re.compile(
-    r'Buffer\.from\s*\(\s*(?:"([A-Za-z0-9+/=_\-]{16,4096})"|\'([A-Za-z0-9+/=_\-]{16,4096})\')\s*,\s*["\']base64(?:url)?["\']\s*\)'
+    r'Buffer\.from\s*\(\s*(?:"([A-Za-z0-9+/=_\-]{8,4096})"|\'([A-Za-z0-9+/=_\-]{8,4096})\')\s*,\s*["\']base64(?:url)?["\']\s*\)'
+)
+_B64_BASIC_AUTH_RE = re.compile(
+    r'(?i)\bBasic\s+([A-Za-z0-9+/_\-]{8,1024}={0,2})(?![A-Za-z0-9+/=_\-])'
+)
+_B64_AUTH_SCHEME_RE = re.compile(
+    r'(?i)\b(?:Authorization|Proxy-Authorization)\s*["\']?\s*[:=]\s*["\']?(?:Bearer|Token|ApiKey)\s+([A-Za-z0-9+/_\-]{12,2048}={0,2})(?![A-Za-z0-9+/=_\-])'
+)
+_B64_DATA_TEXT_URI_RE = re.compile(
+    r'data:(?:text/[^;,]+|application/(?:json|xml|javascript|octet-stream|x-www-form-urlencoded))(?:;[^,]*)?;base64,([A-Za-z0-9+/=_\-]{8,4096})',
+    re.IGNORECASE,
+)
+_B64_QUOTED_RE = re.compile(
+    r'(?:"([A-Za-z0-9+/_\-]{12,4096}={0,2})"|\'([A-Za-z0-9+/_\-]{12,4096}={0,2})\')'
 )
 _B64_LITERAL_RE = re.compile(
-    r'(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/_\-]{20,4096}={0,2})(?![A-Za-z0-9+/=_\-])'
+    r'(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/_\-]{16,4096}={0,2})(?![A-Za-z0-9+/=_\-])'
 )
 _HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
 _EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,12}\b")
@@ -1329,6 +1342,26 @@ def _scan_text_core(
     return deduplicate_secrets(findings)
 
 
+def _looks_like_meaningful_decoded_text(decoded: str) -> bool:
+    """Return True if decoded Base64 UTF-8 text is clean, readable, and non-trivial."""
+    stripped = decoded.strip()
+    if len(stripped) < 4:
+        return False
+    # Reject single repeated character or pure whitespace/punctuation
+    if len(set(stripped)) <= 2:
+        return False
+    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t")
+    if printable / max(len(decoded), 1) < 0.90:
+        return False
+    if not any(ch.isalnum() for ch in stripped):
+        return False
+    # Reject non-ASCII mojibake bursts (random bytes that coincidentally decode as valid UTF-8)
+    ascii_printable = sum(1 for ch in decoded if 32 <= ord(ch) <= 126 or ch in "\r\n\t")
+    if ascii_printable / max(len(decoded), 1) < 0.85:
+        return False
+    return True
+
+
 def _inspect_base64_candidates(
     url: str,
     body: str,
@@ -1336,9 +1369,13 @@ def _inspect_base64_candidates(
     line_starts: List[int],
     base_line_offset: int,
 ) -> List[Dict[str, Any]]:
-    """Safely decode bounded Base64 calls & literals and check decoded text for secret patterns."""
+    """Safely decode bounded Base64 values (calls, Basic auth, headers, data URIs, quoted & standalone literals).
+
+    Reports both Base64-encoded secrets (``classification="encoded_secret"``) and
+    other valid Base64-encoded readable data (``classification="encoded_data"``),
+    always preserving the original encoded evidence and source line number.
+    """
     findings: List[Dict[str, Any]] = []
-    # Track (line, token) to avoid re-decoding exact same token on same line
     checked: Set[Tuple[int, str]] = set()
     jwt_spans = [(m.start(), m.end()) for m in _JWT_RE.finditer(body)]
     data_img_spans = [(m.start(), m.end() + 4096) for m in _DATA_IMAGE_RE.finditer(body)]
@@ -1352,33 +1389,103 @@ def _inspect_base64_candidates(
                 return True
         return False
 
-    def _try_decode(token: str, offset: int, method: str) -> None:
+    def _try_decode(
+        token: str,
+        offset: int,
+        method: str,
+        *,
+        min_len: int = 12,
+        report_generic: bool = True,
+        require_b64_signal: bool = False,
+        context_label: str = "",
+    ) -> None:
         if len(checked) >= _MAX_B64_CANDIDATES:
             return
-        if len(token) < _MIN_B64_LEN or len(token) > _MAX_B64_LEN:
+        tok = token.strip()
+        if len(tok) < min_len or len(tok) > _MAX_B64_LEN:
             return
-        if _HEX_ONLY_RE.fullmatch(token):
+        if _HEX_ONLY_RE.fullmatch(tok):
             return
         if _in_skipped_span(offset):
             return
+        if require_b64_signal:
+            has_pad_or_sym = ("=" in tok) or ("+" in tok) or ("/" in tok)
+            has_mixed = (
+                any(ch.islower() for ch in tok)
+                and any(ch.isupper() for ch in tok)
+                and any(ch.isdigit() for ch in tok)
+            )
+            if not (has_pad_or_sym or (has_mixed and len(tok) >= 16)):
+                return
+            # Avoid matching obvious identifier/path strings without padding
+            if "=" not in tok and (
+                "-" in tok and "_" not in tok and "+" not in tok and "/" not in tok
+            ):
+                return
+            if "=" not in tok and (
+                "_" in tok and "-" not in tok and "+" not in tok and "/" not in tok
+            ):
+                return
+            if tok.startswith("/") and "=" not in tok:
+                return
+
         line_no = base_line_offset + _offset_to_line(line_starts, offset)
-        ck = (line_no, token)
+        ck = (line_no, tok)
         if ck in checked:
             return
         checked.add(ck)
 
-        raw = _safe_b64_decode_bytes(token)
-        if not raw or len(raw) < 8:
+        raw = _safe_b64_decode_bytes(tok)
+        if not raw or len(raw) < 3:
             return
+
+        # Try strict UTF-8 decode
+        decoded: Optional[str] = None
         try:
             decoded = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return
-        printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\r\n\t")
-        if printable / max(len(decoded), 1) < 0.90:
+            decoded = None
+
+        # 1. HTTP Basic Auth: `Basic <base64>` (frequently decodes to `user:password`)
+        if context_label == "basic_auth":
+            if decoded and ":" in decoded and _looks_like_meaningful_decoded_text(decoded):
+                findings.append(
+                    _make_finding(
+                        secret_type="Base64 Encoded Basic Auth",
+                        value=f"Basic {tok}",
+                        url=url,
+                        source_file=source_file,
+                        line=line_no,
+                        detection_method=method,
+                        confidence="high",
+                        classification="encoded_secret",
+                        note="HTTP Basic Authorization credential decoded (original encoded evidence preserved).",
+                        encoded_value=f"Basic {tok}",
+                        decoded_preview=redact_secret(decoded, "credential"),
+                    )
+                )
+            elif decoded and _looks_like_meaningful_decoded_text(decoded):
+                findings.append(
+                    _make_finding(
+                        secret_type="Base64 Encoded Data (Basic)",
+                        value=f"Basic {tok}",
+                        url=url,
+                        source_file=source_file,
+                        line=line_no,
+                        detection_method=method,
+                        confidence="medium",
+                        classification="encoded_data",
+                        note="Base64 token following 'Basic' keyword (original encoded evidence preserved).",
+                        encoded_value=f"Basic {tok}",
+                        decoded_preview=redact_secret(decoded, "credential"),
+                    )
+                )
             return
 
-        # Re-run core scanner with allow_base64=False (strict single-pass, zero recursion!)
+        if decoded is None or not _looks_like_meaningful_decoded_text(decoded):
+            return
+
+        # 2. Check decoded content against all core secret patterns (single-pass, zero recursion!)
         inner_hits = _scan_text_core(
             url,
             decoded,
@@ -1386,15 +1493,16 @@ def _inspect_base64_candidates(
             base_line_offset=0,
             allow_base64=False,
         )
-        # Also catch raw decoded key=value secrets that might be short inside an explicit atob() call
+        matched_secret = False
         for inner in inner_hits:
             if inner["type"] == "IP Address (Internal)":
                 continue
+            matched_secret = True
             inner_type = f"Base64 Encoded {inner['type']}"
             findings.append(
                 _make_finding(
                     secret_type=inner_type,
-                    value=token,
+                    value=tok,
                     url=url,
                     source_file=source_file,
                     line=line_no,
@@ -1402,32 +1510,92 @@ def _inspect_base64_candidates(
                     confidence=inner.get("confidence", "medium"),
                     classification="encoded_secret",
                     note=f"Decoded content matched {inner['type']} (original encoded evidence preserved).",
-                    encoded_value=token,
+                    encoded_value=tok,
                     decoded_preview=redact_secret(str(inner.get("value", "")), str(inner.get("classification", ""))),
                 )
             )
 
-    # Priority 1: Explicit Base64 decode calls (atob, Base64.parse, Buffer.from(..., 'base64'), etc.)
+        if matched_secret or not report_generic:
+            return
+
+        # 3. Report other valid Base64-encoded readable data (e.g. "<base64>", atob("<base64>"), data:...;base64,<base64>)
+        decoded_clean = re.sub(r"\s+", " ", decoded.strip())
+        looks_kv_or_json = (
+            (decoded_clean.startswith("{") and decoded_clean.endswith("}"))
+            or (":" in decoded_clean and len(decoded_clean) >= 6)
+            or ("=" in decoded_clean and len(decoded_clean) >= 6)
+        )
+        if context_label == "explicit_call":
+            conf = "medium" if looks_kv_or_json else "low"
+            sec_t = "Base64 Encoded Data"
+            note = "Valid Base64 decoded from explicit decode call (original encoded evidence preserved)."
+        elif context_label == "auth_header":
+            conf = "medium"
+            sec_t = "Base64 Encoded Auth Token"
+            note = "Valid Base64 value in Authorization header (original encoded evidence preserved)."
+        elif context_label == "data_uri":
+            conf = "low" if looks_kv_or_json else "info"
+            sec_t = "Base64 Encoded Data URI"
+            note = "Valid Base64 text/config payload inside data URI (original encoded evidence preserved)."
+        else:
+            # Quoted / standalone generic Base64
+            conf = "low" if looks_kv_or_json else "info"
+            sec_t = "Base64 Encoded Data"
+            note = "Valid Base64-encoded readable text (original encoded evidence preserved; review for sensitivity)."
+
+        preview = redact_secret(decoded_clean, "credential") if (context_label == "auth_header" or looks_kv_or_json) else decoded_clean[:120]
+        findings.append(
+            _make_finding(
+                secret_type=sec_t,
+                value=tok,
+                url=url,
+                source_file=source_file,
+                line=line_no,
+                detection_method=method,
+                confidence=conf,
+                classification="encoded_data",
+                note=note,
+                encoded_value=tok,
+                decoded_preview=preview,
+            )
+        )
+
+    # Priority 1: `Basic <base64>` credentials
+    for m in _B64_BASIC_AUTH_RE.finditer(body):
+        _try_decode(m.group(1), m.start(), "base64_basic_auth", min_len=8, context_label="basic_auth")
+
+    # Priority 2: Authorization Bearer/Token/ApiKey with Base64 value
+    for m in _B64_AUTH_SCHEME_RE.finditer(body):
+        _try_decode(m.group(1), m.start(), "base64_auth_header", min_len=12, require_b64_signal=True, context_label="auth_header")
+
+    # Priority 3: Explicit Base64 decode calls (atob, Base64.parse, Buffer.from(..., 'base64'), etc.)
     for m in _B64_CALL_RE.finditer(body):
         tok = m.group(1) or m.group(2) or ""
-        _try_decode(tok, m.start(), "base64_call_decode")
+        _try_decode(tok, m.start(), "base64_call_decode", min_len=8, context_label="explicit_call")
     for m in _BUFFER_B64_RE.finditer(body):
         tok = m.group(1) or m.group(2) or ""
-        _try_decode(tok, m.start(), "base64_call_decode")
+        _try_decode(tok, m.start(), "base64_call_decode", min_len=8, context_label="explicit_call")
 
-    # Priority 2: Standalone Base64 literals (with stricter sanity checks to avoid noise)
+    # Priority 4: Text/JSON/config data URIs (`data:text/plain;base64,...`, `data:application/json;base64,...`)
+    for m in _B64_DATA_TEXT_URI_RE.finditer(body):
+        _try_decode(m.group(1), m.start(), "base64_data_uri", min_len=8, context_label="data_uri")
+
+    # Priority 5: Quoted Base64 strings (`"<base64>"` or `'<base64>'`)
+    for m in _B64_QUOTED_RE.finditer(body):
+        if len(checked) >= _MAX_B64_CANDIDATES:
+            break
+        tok = m.group(1) or m.group(2) or ""
+        _try_decode(tok, m.start(), "base64_decode", min_len=12, require_b64_signal=True)
+
+    # Priority 6: Unquoted standalone Base64 literals
     for m in _B64_LITERAL_RE.finditer(body):
         if len(checked) >= _MAX_B64_CANDIDATES:
             break
         tok = m.group(1)
-        # Skip pure alphabetic camelCase identifiers (very rare valid Base64 secrets without digits/symbols)
-        if tok.isalpha() and len(tok) < 28:
-            continue
-        # Skip obvious URL/file path fragments containing '/' right before/after non-base64 chars
         prev_ch = body[m.start() - 1] if m.start() > 0 else " "
         if prev_ch in ("/", ".") and not tok.endswith("="):
             continue
-        _try_decode(tok, m.start(), "base64_decode")
+        _try_decode(tok, m.start(), "base64_decode", min_len=16, require_b64_signal=True)
 
     return findings
 
@@ -1443,7 +1611,7 @@ def summarize_secrets(secrets: Iterable[Dict[str, Any]]) -> Dict[str, int]:
     for s in deduped:
         s_type = str(s.get("type") or "")
         s_cls = str(s.get("classification") or "")
-        if s_cls == "encoded_secret" or s_type.startswith("Base64 Encoded "):
+        if s_cls in ("encoded_secret", "encoded_data") or s_type.startswith("Base64 "):
             base64_findings += 1
         elif s_type in ("Hardcoded AES Key", "Hardcoded AES IV") or s.get("crypto_context"):
             aes_findings += 1

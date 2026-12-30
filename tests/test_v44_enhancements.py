@@ -193,8 +193,44 @@ def test_base64_inspection_preserves_encoded_evidence_and_handles_urlsafe():
         assert f["value"] == f["encoded_value"]
         assert "decoded_preview" in f
     assert not any("SGVsbG8" in (f.get("encoded_value") or "") for f in b64_hits)
+    # Generic readable Base64 data is ALSO reported under encoded_data (not encoded_secret)
+    b64_data = [f for f in findings if f["classification"] == "encoded_data"]
+    assert any("SGVsbG8" in (f.get("encoded_value") or "") for f in b64_data)
     # Redaction masks sensitive values
     assert fake_tok not in redact_secret(fake_tok, "credential")
+
+
+def test_base64_basic_auth_quoted_data_uri_and_explicit_calls():
+    basic_b64 = base64.b64encode(b"svcuser:DemoPass!9").decode("ascii")
+    quoted_b64 = base64.b64encode(b"internal-flag=enabled").decode("ascii")
+    uri_b64 = base64.b64encode(b'{"env":"staging"}').decode("ascii")
+    call_b64 = base64.b64encode(b"custom-value").decode("ascii")
+
+    sample = (
+        f'headers["Authorization"] = "Basic {basic_b64}";\n'
+        f'const cfg = "{quoted_b64}";\n'
+        f'const src = "data:application/json;base64,{uri_b64}";\n'
+        f'const val = atob("{call_b64}");\n'
+        'const img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";\n'
+        'const plainWord = "applicationName";\n'
+    )
+    findings = extract_secrets("https://local.test/auth.js", sample, source_file="auth.js")
+
+    basic_hits = [f for f in findings if f["type"] == "Base64 Encoded Basic Auth"]
+    assert len(basic_hits) == 1
+    assert basic_hits[0]["line"] == 1
+    assert basic_hits[0]["encoded_value"] == f"Basic {basic_b64}"
+    assert basic_hits[0]["classification"] == "encoded_secret"
+    assert basic_hits[0]["confidence"] == "high"
+    assert "DemoPass!9" not in basic_hits[0]["decoded_preview"]
+
+    encoded_vals = {f.get("encoded_value") for f in findings if f["type"].startswith("Base64 ")}
+    assert quoted_b64 in encoded_vals
+    assert uri_b64 in encoded_vals
+    assert call_b64 in encoded_vals
+    # Media data URI and ordinary identifier must NOT be flagged
+    assert not any("iVBORw0KGgo" in (v or "") for v in encoded_vals)
+    assert not any(v == "applicationName" for v in encoded_vals)
 
 
 def test_location_aware_duplicate_secrets_policy():
