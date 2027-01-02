@@ -518,7 +518,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 119 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 120 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

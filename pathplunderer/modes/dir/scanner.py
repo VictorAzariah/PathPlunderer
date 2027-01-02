@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import signal
@@ -22,6 +23,8 @@ from ...constants import (
     AUTO_SITEMAP_FILENAMES,
     BACKUP_EXTS,
     CRAWL_JUNK_EXTS,
+    MAX_AUTO_EXTS,
+    MAX_AUTO_WORDS_PER_DIR,
     DEFAULT_BLACKLIST,
     DEFAULT_BROWSER_NAV_TIMEOUT,
     DEFAULT_BROWSER_SETTLE_TIME,
@@ -1038,40 +1041,129 @@ class PathPlunderer:
             self._analyze_body_live(result.url, bt)
 
             if self.collect_exts:
+                if hasattr(resp, "headers") and resp.headers:
+                    self._infer_exts_from_headers(resp.headers)
                 if "." in filename:
                     self._record_ext_if_useful("." + filename.rsplit(".", 1)[-1])
                 for lnk in extracted_urls:
                     self._record_ext_if_useful(url_extension(lnk))
 
             if self.collect_words or self.do_extract_links:
+                if hasattr(resp, "headers") and resp.headers:
+                    self._collect_words_from_headers(resp.headers)
                 for lnk in extracted_urls:
                     lpath = urlparse(lnk).path.strip("/")
                     for seg in lpath.split("/"):
-                        seg = seg.strip()
-                        if seg and len(seg) >= 2 and not seg.isdigit():
-                            if seg.lower() not in self._wordlist_lower:
-                                self.discovered_words.add(seg)
-                            base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
-                            if base_seg and len(base_seg) >= 2 and not base_seg.isdigit() and base_seg.lower() not in self._wordlist_lower:
-                                self.discovered_words.add(base_seg)
+                        self._record_word_if_useful(seg)
+                        base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
+                        self._record_word_if_useful(base_seg)
 
         if not redirect_is_listing and not self._interrupt.is_aborted(cancel_event):
             if self.registry.try_claim_report(result.url):
                 self._record_and_print_result(result, print_line=True)
 
         if self.collect_backups and resp.status_code < 500:
-            self._check_backups(target, resp.status_code, result.url, cancel_event=cancel_event)
+            src_hash = hashlib.md5(content).hexdigest() if (resp.status_code == 200 and content) else ""
+            self._check_backups(target, resp.status_code, result.url, source_body_hash=src_hash, cancel_event=cancel_event)
 
     def _record_ext_if_useful(self, raw_ext: str) -> None:
         ext = (raw_ext or "").lower().strip()
         if not ext or not ext.startswith(".") or not (2 <= len(ext) <= 8):
             return
-        if ext in CRAWL_JUNK_EXTS or ext in (".min", ".bak", ".bak2", ".old", ".orig", ".tmp", ".swp", ".save"):
+        if ext in CRAWL_JUNK_EXTS or ext in (".min", ".bak", ".bak2", ".backup", ".bkp", ".old", ".orig", ".copy", ".dist", ".tmp", ".swp", ".save"):
             return
         if not ext[1:].isalnum() or ext[1:].isdigit():
             return
         with self._lock:
             self.discovered_exts.add(ext)
+
+    def _record_word_if_useful(self, raw: str) -> None:
+        seg = (raw or "").strip()
+        if not seg or len(seg) < 2 or len(seg) > 32:
+            return
+        low = seg.lower()
+        stop = {"the", "and", "for", "with", "from", "this", "that", "null", "true", "false", "www", "com", "org", "net", "min", "bundle", "chunk", "vendor"}
+        if low.isdigit() or low in stop:
+            return
+        if re.fullmatch(r"[0-9a-f]{16,}", low) or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f\-]{27}", low):
+            return
+        with self._lock:
+            if low not in self._wordlist_lower and re.fullmatch(r"[a-z0-9._\-]+", low):
+                self.discovered_words.add(seg)
+            expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", seg)
+            for tok in re.split(r"[\-_.\s]+", expanded):
+                t = tok.strip().lower()
+                if (
+                    2 <= len(t) <= 24
+                    and not t.isdigit()
+                    and t not in stop
+                    and t not in self._wordlist_lower
+                    and not re.fullmatch(r"[0-9a-f]{12,}", t)
+                ):
+                    self.discovered_words.add(t)
+
+    def _infer_exts_from_headers(self, headers: Any) -> None:
+        low_hdrs = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+        powered = low_hdrs.get("x-powered-by", "").lower()
+        server = low_hdrs.get("server", "").lower()
+        cookie = low_hdrs.get("set-cookie", "").lower()
+        if "php" in powered or "phpsessid" in cookie:
+            for e in (".php", ".phtml", ".inc"):
+                self._record_ext_if_useful(e)
+        if "asp.net" in powered or "x-aspnet-version" in low_hdrs or "asp.net_sessionid" in cookie:
+            for e in (".aspx", ".asp", ".ashx", ".asmx", ".config"):
+                self._record_ext_if_useful(e)
+        if "jsessionid" in cookie or "tomcat" in server or "jetty" in server or "spring" in powered:
+            for e in (".jsp", ".do", ".action"):
+                self._record_ext_if_useful(e)
+        if "cfid=" in cookie or "cftoken=" in cookie:
+            self._record_ext_if_useful(".cfm")
+        if "connect.sid" in cookie or "express" in powered:
+            for e in (".json", ".js"):
+                self._record_ext_if_useful(e)
+        disp = low_hdrs.get("content-disposition", "")
+        if disp:
+            fm = re.search(r"""filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?""", disp, re.IGNORECASE)
+            if fm and "." in fm.group(1):
+                self._record_ext_if_useful("." + fm.group(1).strip().rsplit(".", 1)[-1])
+
+    def _collect_words_from_headers(self, headers: Any) -> None:
+        low_hdrs = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+        disp = low_hdrs.get("content-disposition", "")
+        if disp:
+            fm = re.search(r"""filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?""", disp, re.IGNORECASE)
+            if fm:
+                fname = fm.group(1).strip()
+                self._record_word_if_useful(fname.rsplit(".", 1)[0] if "." in fname else fname)
+
+    def _build_backup_candidates(self, base_target: str) -> List[str]:
+        """Generate smart backup, Vim swap, stem-swap, and dir-archive candidates."""
+        parsed = urlparse(base_target)
+        parent, _, leaf = parsed.path.rpartition("/")
+        if not leaf:
+            return []
+        prefix = f"{parsed.scheme}://{parsed.netloc}{parent}/"
+        cands: List[str] = [base_target + bext for bext in BACKUP_EXTS]
+
+        if "." in leaf and not leaf.startswith("."):
+            stem, _, ext = leaf.rpartition(".")
+            if stem and ext:
+                # Vim dot-prefixed swap files (.config.php.swp, .swo, .swn)
+                for swp in (".swp", ".swo", ".swn"):
+                    cands.append(f"{prefix}.{leaf}{swp}")
+                # Stem-rewritten backups (config.bak, config.bak.php, config_old.php, config-backup.php)
+                cands.extend([
+                    f"{prefix}{stem}.bak",
+                    f"{prefix}{stem}.bak.{ext}",
+                    f"{prefix}{stem}.old.{ext}",
+                    f"{prefix}{stem}_old.{ext}",
+                    f"{prefix}{stem}-backup.{ext}",
+                ])
+        elif not leaf.startswith("."):
+            # Directory / extensionless app endpoints: common archive backups
+            cands.extend([f"{base_target}.zip", f"{base_target}.tar.gz"])
+
+        return list(dict.fromkeys(cands))
 
     def _check_backups(
         self,
@@ -1079,9 +1171,10 @@ class PathPlunderer:
         status_code: int,
         source_page: str,
         *,
+        source_body_hash: str = "",
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
-        """Probe backup variants (.bak, .old, ~, .orig, .swp, etc.) for a discovered file URL."""
+        """Probe smart backup variants (suffixes, Vim dot-swap, stem-swap, dir archives) with FP suppression."""
         if not self.collect_backups or status_code >= 500:
             return
         base_target = target_url.split("?", 1)[0].split("#", 1)[0]
@@ -1090,16 +1183,15 @@ class PathPlunderer:
         if not base_target or base_target == origin_url(self.url).rstrip("/") or base_target == self.url.rstrip("/"):
             return
         low_target = base_target.lower()
-        if any(low_target.endswith(bx.lower()) for bx in BACKUP_EXTS):
+        if any(low_target.endswith(bx.lower()) for bx in BACKUP_EXTS) or low_target.endswith((".swo", ".swn")):
             return
         ext = url_extension(base_target).lower()
         if ext in CRAWL_JUNK_EXTS:
             return
 
-        for bext in BACKUP_EXTS:
+        for b_url in self._build_backup_candidates(base_target):
             if not self._interrupt.wait_until_resumed(cancel_event):
                 break
-            b_url = base_target + bext
             if not self.registry.try_claim_request(b_url):
                 continue
             bresp = self.http_client.request("GET", b_url, cancel_event=cancel_event)
@@ -1107,9 +1199,13 @@ class PathPlunderer:
                 continue
             if self._should_filter(bresp, request_url=b_url):
                 continue
+            b_content = getattr(bresp, "content", b"") or b""
+            # Soft-backup FP guard: skip if 200 backup returns exact same body as live target
+            if source_body_hash and bresp.status_code == 200 and b_content:
+                if hashlib.md5(b_content).hexdigest() == source_body_hash:
+                    continue
             if self._interrupt.is_aborted(cancel_event):
                 break
-            b_content = getattr(bresp, "content", b"") or b""
             b_bt = getattr(bresp, "text", "") or ""
             b_ct = (bresp.headers.get("Content-Type", "") if hasattr(bresp, "headers") else "").split(";", 1)[0].strip()
             if b_bt:
@@ -1742,17 +1838,19 @@ class PathPlunderer:
                         self._scan_dir(base, cancel_event=dir_cancel)
 
                     if not self.crawl_secrets_only and (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
-                        new_words = {
+                        new_words = sorted(
                             w for w in (self.discovered_words - words_before)
                             if w.lower() not in self._wordlist_lower
-                        }
+                        )[:MAX_AUTO_WORDS_PER_DIR]
                         if new_words:
                             words_before.update(new_words)
                             tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
-                            self._scan_dir(base, extra_words=list(new_words), cancel_event=dir_cancel)
+                            self._scan_dir(base, extra_words=new_words, cancel_event=dir_cancel)
 
                     if not self.crawl_secrets_only and self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
-                        new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
+                        new_exts = [e for e in sorted(self.discovered_exts - exts_before) if e not in self.exts]
+                        avail_ext_slots = max(0, MAX_AUTO_EXTS - max(0, len(self.exts) - 1))
+                        new_exts = new_exts[:avail_ext_slots]
                         if new_exts:
                             exts_before.update(new_exts)
                             self.exts.extend(new_exts)
@@ -1882,23 +1980,36 @@ class PathPlunderer:
                                     and not self.recursion_manager.is_dir_listing(r.url)
                                     and bool(url_extension(r.url))
                                 ][:50]
+                                with self._lock:
+                                    body_hash_map = {
+                                        u: hashlib.md5(b.encode("utf-8", errors="replace")).hexdigest()
+                                        for u, b in self._crawl_page_bodies
+                                        if b
+                                    }
                                 for cr in crawl_new:
                                     if self._interrupt.is_aborted(dir_cancel):
                                         break
-                                    self._check_backups(cr.url, cr.status, cr.source_page or base, cancel_event=dir_cancel)
+                                    self._check_backups(
+                                        cr.url,
+                                        cr.status,
+                                        cr.source_page or base,
+                                        source_body_hash=body_hash_map.get(cr.url, ""),
+                                        cancel_event=dir_cancel,
+                                    )
 
                             if (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
-                                crawl_words = {
+                                crawl_words = sorted(
                                     w for w in (self.discovered_words - words_before)
                                     if w.lower() not in self._wordlist_lower
-                                }
+                                )[:MAX_AUTO_WORDS_PER_DIR]
                                 if crawl_words:
                                     words_before.update(crawl_words)
                                     tqdm.write(f"{cyn}  [-g] {len(crawl_words)} new word(s) from crawl — rescanning {base}{rst}")
-                                    self._scan_dir(base, extra_words=list(crawl_words), cancel_event=dir_cancel)
+                                    self._scan_dir(base, extra_words=crawl_words, cancel_event=dir_cancel)
 
                             if self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
-                                crawl_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
+                                avail_ext_slots = max(0, MAX_AUTO_EXTS - max(0, len(self.exts) - 1))
+                                crawl_exts = [e for e in sorted(self.discovered_exts - exts_before) if e not in self.exts][:avail_ext_slots]
                                 if crawl_exts:
                                     exts_before.update(crawl_exts)
                                     self.exts.extend(crawl_exts)
@@ -2161,9 +2272,13 @@ class PathPlunderer:
 
                 def _on_probe_response(p_url: str, p_resp: Any, p_src: str) -> None:
                     p_bt = getattr(p_resp, "text", "") or ""
+                    p_content = getattr(p_resp, "content", b"") or b""
                     if p_bt:
                         with self._lock:
                             self._crawl_page_bodies.append((p_url, p_bt))
+                    if self.collect_backups and getattr(p_resp, "status_code", 0) < 400:
+                        p_hash = hashlib.md5(p_content).hexdigest() if (getattr(p_resp, "status_code", 0) == 200 and p_content) else ""
+                        self._check_backups(p_url, int(p_resp.status_code), p_src, source_body_hash=p_hash, cancel_event=probe_cancel)
                     if self.crawl:
                         with probe_seed_lock:
                             probe_crawl_seeds.append(

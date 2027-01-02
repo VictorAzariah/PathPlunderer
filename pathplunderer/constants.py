@@ -53,7 +53,12 @@ AUTOTHROTTLE_COOLDOWN: float = 30.0
 AUTOTHROTTLE_STEP: float = 0.5
 AUTOTHROTTLE_MIN: int = 10
 
-BACKUP_EXTS: List[str] = ["~", ".bak", ".bak2", ".old", ".1", ".orig", ".tmp", ".swp", ".save"]
+BACKUP_EXTS: List[str] = [
+    "~", ".bak", ".bak2", ".backup", ".bkp", ".old", ".1", ".orig", ".copy", ".dist", ".tmp", ".swp", ".save",
+]
+
+MAX_AUTO_EXTS: int = 15
+MAX_AUTO_WORDS_PER_DIR: int = 200
 
 # Directories skipped by smart-recursion (static/asset dirs, not sensitive)
 SMART_SKIP_DIRS: set[str] = {

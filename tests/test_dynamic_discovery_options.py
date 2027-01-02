@@ -21,6 +21,8 @@ def _start_server():
             "<html><body>"
             '<a href="/report.php">report</a>'
             '<a href="/hiddenword/overview">overview</a>'
+            '<a href="/billing_portal/a1b2c3d4e5f60718293a">bp</a>'
+            '<a href="/same.php">same</a>'
             '<img src="/logo.png">'
             "</body></html>",
         ),
@@ -37,10 +39,20 @@ def _start_server():
         ),
         "/admin.php": (200, "text/html", "<html><body>found via -E</body></html>"),
         "/admin.php.old": (200, "text/plain", "old admin backup"),
+        "/.report.php.swp": (200, "text/plain", "vim swap backup"),
+        "/report.bak.php": (200, "text/plain", "stem bak php"),
+        "/report_old.php": (200, "text/plain", "stem old php"),
+        "/same.php": (200, "text/plain", "EXACT_SAME_CONTENT"),
+        "/same.php.bak": (200, "text/plain", "EXACT_SAME_CONTENT"),
         "/hiddenword": (200, "text/plain", "found via -g / --links from crawl"),
+        "/billing": (200, "text/plain", "found via compound sub-token split"),
+        "/billing_portal": (200, "text/html", "<html><body>bp</body></html>"),
         "/logo.png": (200, "image/png", "PNG"),
         "/admin": (200, "text/html", "<html><body>admin</body></html>"),
         "/admin.bak": (200, "text/plain", "dir-less admin bak"),
+        "/admin.zip": (200, "application/zip", "PK-FAKE-ADMIN-ZIP"),
+        "/env.js": (200, "application/javascript", "window.CFG = {};"),
+        "/env.js.bak": (200, "text/plain", "backup of probed env.js"),
         "/sub/": (200, "text/html", "<html><body>sub</body></html>"),
         "/sub/.bak": (200, "text/plain", "MUST_NOT_REQUEST"),
     }
@@ -65,6 +77,9 @@ def _start_server():
             raw = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if p == "/":
+                self.send_header("X-Powered-By", "PHP/8.2.0")
+                self.send_header("Content-Disposition", 'inline; filename="portal_export.jsp"')
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             if not head_only:
@@ -133,10 +148,45 @@ def test_db_ext_words_links_work_end_to_end_without_junk_exts(tmp_path: Path):
 
         # --db checked backups on dirbust AND crawled files, scanned backup body for secrets, and avoided /sub/.bak
         assert any(u.endswith("/admin.bak") and any(r.url == u and r.note == "BACKUP" for r in results) for u in urls)
+        assert any(u.endswith("/admin.zip") for u in urls)
         assert any(u.endswith("/report.php.bak") for u in urls)
+        assert any(u.endswith("/.report.php.swp") for u in urls)
+        assert any(u.endswith("/report.bak.php") for u in urls)
+        assert any(u.endswith("/report_old.php") for u in urls)
         assert any(u.endswith("/admin.php.old") for u in urls)
+        # Soft-backup FP guard: /same.php.bak echoes /same.php identically and must NOT be reported as BACKUP
+        assert not any(r.url.endswith("/same.php.bak") and r.note == "BACKUP" for r in results)
+        # Compound sub-token split & hex-hash rejection
+        assert any(u.endswith("/billing") for u in urls)
+        assert "a1b2c3d4e5f60718293a" not in scanner.discovered_words
+        # Tech-stack header & Content-Disposition extension inference (.phtml / .inc / .jsp)
+        assert ".phtml" in scanner.exts or ".inc" in scanner.exts
+        assert ".jsp" in scanner.exts
         assert "/sub/.bak" not in requested
         assert any(s["type"] == "Hardcoded Password" and "report.php.bak" in s["source_file"] for s in scanner.all_secrets)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_probe_hit_backups_are_checked_under_db(tmp_path: Path):
+    srv, base_url, _ = _start_server()
+    try:
+        wl = tmp_path / "wl.txt"
+        wl.write_text("dummy\n", encoding="utf-8")
+        scanner = PathPlunderer(
+            url=base_url,
+            wordfile=str(wl),
+            collect_backups=True,
+            probe=True,
+            browser=False,
+            no_progress=True,
+            no_color=True,
+        )
+        res = scanner.checkAndRun()
+        urls = {r.url for r in res}
+        assert any(u.endswith("/env.js") for u in urls)
+        assert any(u.endswith("/env.js.bak") for u in urls)
     finally:
         srv.shutdown()
         srv.server_close()

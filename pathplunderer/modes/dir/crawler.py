@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -214,24 +215,79 @@ class RecursiveCrawler:
             lpath = urlparse(url).path.strip("/")
             with self._lock:
                 for seg in lpath.split("/"):
-                    seg = seg.strip()
-                    if seg and len(seg) >= 2 and not seg.isdigit():
-                        self.discovered_words.add(seg)
-                        base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
-                        if len(base_seg) >= 2 and not base_seg.isdigit():
-                            self.discovered_words.add(base_seg)
+                    self._add_smart_word_locked(seg)
+                    base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
+                    self._add_smart_word_locked(base_seg)
         if self.collect_exts:
-            ext = url_extension(url).lower()
+            self._add_useful_ext(url_extension(url))
+
+    def _add_smart_word_locked(self, raw: str) -> None:
+        seg = raw.strip()
+        if not seg or len(seg) < 2 or len(seg) > 32:
+            return
+        low = seg.lower()
+        if low.isdigit() or low in ("the", "and", "for", "with", "from", "this", "that", "null", "true", "false"):
+            return
+        # Reject long hex hashes / UUIDs / chunk hashes
+        if re.fullmatch(r"[0-9a-f]{16,}", low) or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f\-]{27}", low):
+            return
+        if re.fullmatch(r"[a-z0-9._\-]+", low):
+            self.discovered_words.add(seg)
+        # Split compound kebab/snake/camel tokens (e.g. billing_reports, internal-portal, adminPanel)
+        expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", seg)
+        for tok in re.split(r"[\-_.\s]+", expanded):
+            t = tok.strip().lower()
             if (
-                ext
-                and 2 <= len(ext) <= 8
-                and ext not in CRAWL_JUNK_EXTS
-                and ext[1:].isalnum()
-                and not ext[1:].isdigit()
-                and ext not in (".min", ".bak", ".bak2", ".old", ".orig", ".tmp", ".swp", ".save")
+                2 <= len(t) <= 24
+                and not t.isdigit()
+                and not re.fullmatch(r"[0-9a-f]{12,}", t)
+                and t not in ("the", "and", "for", "with", "from", "this", "that", "www", "com", "org", "net", "min", "bundle", "chunk", "vendor")
             ):
-                with self._lock:
-                    self.discovered_exts.add(ext)
+                self.discovered_words.add(t)
+
+    def _add_useful_ext(self, raw_ext: str) -> None:
+        ext = (raw_ext or "").lower().strip()
+        if not ext or not ext.startswith(".") or not (2 <= len(ext) <= 8):
+            return
+        if ext in CRAWL_JUNK_EXTS or ext in (".min", ".bak", ".bak2", ".backup", ".bkp", ".old", ".orig", ".copy", ".dist", ".tmp", ".swp", ".save"):
+            return
+        if not ext[1:].isalnum() or ext[1:].isdigit():
+            return
+        with self._lock:
+            self.discovered_exts.add(ext)
+
+    def _record_header_signals(self, headers: Any) -> None:
+        if not headers or not (self.collect_exts or self.collect_words or self.extract_links_flag):
+            return
+        low_hdrs = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+        if self.collect_exts:
+            powered = low_hdrs.get("x-powered-by", "").lower()
+            server = low_hdrs.get("server", "").lower()
+            cookie = low_hdrs.get("set-cookie", "").lower()
+            if "php" in powered or "phpsessid" in cookie:
+                for e in (".php", ".phtml", ".inc"):
+                    self._add_useful_ext(e)
+            if "asp.net" in powered or "x-aspnet-version" in low_hdrs or "asp.net_sessionid" in cookie:
+                for e in (".aspx", ".asp", ".ashx", ".asmx", ".config"):
+                    self._add_useful_ext(e)
+            if "jsessionid" in cookie or "tomcat" in server or "jetty" in server or "spring" in powered:
+                for e in (".jsp", ".do", ".action"):
+                    self._add_useful_ext(e)
+            if "cfid=" in cookie or "cftoken=" in cookie:
+                self._add_useful_ext(".cfm")
+            if "connect.sid" in cookie or "express" in powered:
+                for e in (".json", ".js"):
+                    self._add_useful_ext(e)
+        disp = low_hdrs.get("content-disposition", "")
+        if disp:
+            fm = re.search(r"""filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?""", disp, re.IGNORECASE)
+            if fm:
+                fname = fm.group(1).strip()
+                if self.collect_exts and "." in fname:
+                    self._add_useful_ext("." + fname.rsplit(".", 1)[-1])
+                if self.collect_words or self.extract_links_flag:
+                    with self._lock:
+                        self._add_smart_word_locked(fname.rsplit(".", 1)[0] if "." in fname else fname)
 
     def _build_note(self, task: CrawlTask, extra: str = "") -> str:
         parts = ["CRAWL"]
@@ -512,6 +568,9 @@ class RecursiveCrawler:
         if sc < 400 and bt:
             with self._lock:
                 self.crawled_page_bodies.append((task.url, bt))
+
+        if sc < 400 and hasattr(resp, "headers") and resp.headers:
+            self._record_header_signals(resp.headers)
 
         if self.do_extract_secrets and sc < 400 and bt:
             with self._lock:
