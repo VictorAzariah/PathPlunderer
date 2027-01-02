@@ -215,14 +215,21 @@ class RecursiveCrawler:
             with self._lock:
                 for seg in lpath.split("/"):
                     seg = seg.strip()
-                    if seg and len(seg) >= 2:
+                    if seg and len(seg) >= 2 and not seg.isdigit():
                         self.discovered_words.add(seg)
                         base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
-                        if len(base_seg) >= 2:
+                        if len(base_seg) >= 2 and not base_seg.isdigit():
                             self.discovered_words.add(base_seg)
         if self.collect_exts:
-            ext = url_extension(url)
-            if ext and len(ext) <= 6:
+            ext = url_extension(url).lower()
+            if (
+                ext
+                and 2 <= len(ext) <= 8
+                and ext not in CRAWL_JUNK_EXTS
+                and ext[1:].isalnum()
+                and not ext[1:].isdigit()
+                and ext not in (".min", ".bak", ".bak2", ".old", ".orig", ".tmp", ".swp", ".save")
+            ):
                 with self._lock:
                     self.discovered_exts.add(ext)
 

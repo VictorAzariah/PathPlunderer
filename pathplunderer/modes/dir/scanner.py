@@ -21,6 +21,7 @@ from ...config import load_quick_wordlist, load_wordlist, normalize_cli_path, re
 from ...constants import (
     AUTO_SITEMAP_FILENAMES,
     BACKUP_EXTS,
+    CRAWL_JUNK_EXTS,
     DEFAULT_BLACKLIST,
     DEFAULT_BROWSER_NAV_TIMEOUT,
     DEFAULT_BROWSER_SETTLE_TIME,
@@ -412,6 +413,7 @@ class PathPlunderer:
         self.found_paths: List[str] = []
         self.discovered_exts: Set[str] = set()
         self.discovered_words: Set[str] = set()
+        self._wordlist_lower: Set[str] = {w.strip().rstrip("/").lower() for w in self.wordlist if w.strip()}
         self.all_secrets: List[Dict[str, Any]] = []
         self.directory_listings: Dict[str, DirectoryListing] = {}
         self.dir_listing_dirs: Set[str] = set()
@@ -1037,21 +1039,20 @@ class PathPlunderer:
 
             if self.collect_exts:
                 if "." in filename:
-                    self.discovered_exts.add("." + filename.rsplit(".", 1)[-1])
+                    self._record_ext_if_useful("." + filename.rsplit(".", 1)[-1])
                 for lnk in extracted_urls:
-                    ext = url_extension(lnk)
-                    if ext and (len(ext) <= 6 and ext[1:].isalpha() or ext in (".php", ".asp", ".aspx", ".jsp", ".do", ".action", ".cfm", ".cgi", ".pl", ".py", ".rb", ".env", ".json", ".xml", ".yaml", ".yml", ".conf", ".config", ".ini", ".log", ".bak", ".sql", ".gz", ".zip")):
-                        self.discovered_exts.add(ext)
+                    self._record_ext_if_useful(url_extension(lnk))
 
             if self.collect_words or self.do_extract_links:
                 for lnk in extracted_urls:
                     lpath = urlparse(lnk).path.strip("/")
                     for seg in lpath.split("/"):
                         seg = seg.strip()
-                        if seg and len(seg) >= 2:
-                            self.discovered_words.add(seg)
+                        if seg and len(seg) >= 2 and not seg.isdigit():
+                            if seg.lower() not in self._wordlist_lower:
+                                self.discovered_words.add(seg)
                             base_seg = seg.rsplit(".", 1)[0] if "." in seg else seg
-                            if base_seg and len(base_seg) >= 2:
+                            if base_seg and len(base_seg) >= 2 and not base_seg.isdigit() and base_seg.lower() not in self._wordlist_lower:
                                 self.discovered_words.add(base_seg)
 
         if not redirect_is_listing and not self._interrupt.is_aborted(cancel_event):
@@ -1059,27 +1060,75 @@ class PathPlunderer:
                 self._record_and_print_result(result, print_line=True)
 
         if self.collect_backups and resp.status_code < 500:
-            for bext in BACKUP_EXTS:
-                if not self._interrupt.wait_until_resumed(cancel_event):
-                    break
-                b_url = target + bext
-                if not self.registry.try_claim_request(b_url):
-                    continue
-                bresp = self.http_client.request("GET", b_url, cancel_event=cancel_event)
-                if bresp is None or bresp.status_code >= 400 or self._should_filter(bresp, request_url=b_url):
-                    continue
-                if self._interrupt.is_aborted(cancel_event):
-                    break
-                if self.registry.try_claim_report(b_url):
-                    br = ScanResult(
-                        url=getattr(bresp, "url", b_url) or b_url,
-                        status=bresp.status_code,
-                        size=len(getattr(bresp, "content", b"") or b""),
-                        note="BACKUP",
-                        source_page=result.url,
-                        discovery_source="backup",
-                    )
-                    self._record_and_print_result(br, print_line=True)
+            self._check_backups(target, resp.status_code, result.url, cancel_event=cancel_event)
+
+    def _record_ext_if_useful(self, raw_ext: str) -> None:
+        ext = (raw_ext or "").lower().strip()
+        if not ext or not ext.startswith(".") or not (2 <= len(ext) <= 8):
+            return
+        if ext in CRAWL_JUNK_EXTS or ext in (".min", ".bak", ".bak2", ".old", ".orig", ".tmp", ".swp", ".save"):
+            return
+        if not ext[1:].isalnum() or ext[1:].isdigit():
+            return
+        with self._lock:
+            self.discovered_exts.add(ext)
+
+    def _check_backups(
+        self,
+        target_url: str,
+        status_code: int,
+        source_page: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Probe backup variants (.bak, .old, ~, .orig, .swp, etc.) for a discovered file URL."""
+        if not self.collect_backups or status_code >= 500:
+            return
+        base_target = target_url.split("?", 1)[0].split("#", 1)[0]
+        if base_target.endswith("/"):
+            base_target = base_target.rstrip("/")
+        if not base_target or base_target == origin_url(self.url).rstrip("/") or base_target == self.url.rstrip("/"):
+            return
+        low_target = base_target.lower()
+        if any(low_target.endswith(bx.lower()) for bx in BACKUP_EXTS):
+            return
+        ext = url_extension(base_target).lower()
+        if ext in CRAWL_JUNK_EXTS:
+            return
+
+        for bext in BACKUP_EXTS:
+            if not self._interrupt.wait_until_resumed(cancel_event):
+                break
+            b_url = base_target + bext
+            if not self.registry.try_claim_request(b_url):
+                continue
+            bresp = self.http_client.request("GET", b_url, cancel_event=cancel_event)
+            if bresp is None or bresp.status_code >= 400 or bresp.status_code not in self.codes:
+                continue
+            if self._should_filter(bresp, request_url=b_url):
+                continue
+            if self._interrupt.is_aborted(cancel_event):
+                break
+            b_content = getattr(bresp, "content", b"") or b""
+            b_bt = getattr(bresp, "text", "") or ""
+            b_ct = (bresp.headers.get("Content-Type", "") if hasattr(bresp, "headers") else "").split(";", 1)[0].strip()
+            if b_bt:
+                self._analyze_body_live(b_url, b_bt)
+            if self.registry.try_claim_report(b_url):
+                br = ScanResult(
+                    url=getattr(bresp, "url", b_url) or b_url,
+                    status=bresp.status_code,
+                    size=len(b_content),
+                    lines=b_bt.count("\n") + 1 if b_bt.strip() else 0,
+                    words=len(b_bt.split()) if b_bt.strip() else 0,
+                    method="GET",
+                    note="BACKUP",
+                    content_type=b_ct,
+                    source_page=source_page,
+                    discovery_source="backup",
+                    tested=True,
+                )
+                self._record_and_print_result(br, print_line=True)
 
     def _scan_dir(
         self,
@@ -1693,19 +1742,26 @@ class PathPlunderer:
                         self._scan_dir(base, cancel_event=dir_cancel)
 
                     if not self.crawl_secrets_only and (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
-                        new_words = self.discovered_words - words_before
+                        new_words = {
+                            w for w in (self.discovered_words - words_before)
+                            if w.lower() not in self._wordlist_lower
+                        }
                         if new_words:
+                            words_before.update(new_words)
                             tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
                             self._scan_dir(base, extra_words=list(new_words), cancel_event=dir_cancel)
 
                     if not self.crawl_secrets_only and self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
                         new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
                         if new_exts:
+                            exts_before.update(new_exts)
                             self.exts.extend(new_exts)
                             tqdm.write(
                                 f"{cyn}  [-E] {len(new_exts)} new extension(s) found: {' '.join(new_exts)} — rescanning {base}{rst}"
                             )
                             self._scan_dir(base, extra_exts=new_exts, cancel_event=dir_cancel)
+
+                    results_before_crawl = len(self.results)
 
                     if self.crawl and not self._interrupt.is_aborted(dir_cancel):
                         if not crawl_banner_printed:
@@ -1814,6 +1870,42 @@ class PathPlunderer:
                                         )
                                     )
                         self._run_crawl_from_seeds(seed_tasks, cancel_event=dir_cancel)
+
+                        # Post-crawl dynamic discovery: check backups on crawled files and rescan newly found words/exts on base
+                        if not self.crawl_secrets_only and not self._interrupt.is_aborted(dir_cancel):
+                            if self.collect_backups:
+                                crawl_new = [
+                                    r for r in self.results[results_before_crawl:]
+                                    if r.status < 500
+                                    and r.discovery_source not in ("backup", "dir_listing_parse", "probe")
+                                    and not r.url.rstrip("/").endswith(tuple(BACKUP_EXTS))
+                                    and not self.recursion_manager.is_dir_listing(r.url)
+                                    and bool(url_extension(r.url))
+                                ][:50]
+                                for cr in crawl_new:
+                                    if self._interrupt.is_aborted(dir_cancel):
+                                        break
+                                    self._check_backups(cr.url, cr.status, cr.source_page or base, cancel_event=dir_cancel)
+
+                            if (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
+                                crawl_words = {
+                                    w for w in (self.discovered_words - words_before)
+                                    if w.lower() not in self._wordlist_lower
+                                }
+                                if crawl_words:
+                                    words_before.update(crawl_words)
+                                    tqdm.write(f"{cyn}  [-g] {len(crawl_words)} new word(s) from crawl — rescanning {base}{rst}")
+                                    self._scan_dir(base, extra_words=list(crawl_words), cancel_event=dir_cancel)
+
+                            if self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
+                                crawl_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
+                                if crawl_exts:
+                                    exts_before.update(crawl_exts)
+                                    self.exts.extend(crawl_exts)
+                                    tqdm.write(
+                                        f"{cyn}  [-E] {len(crawl_exts)} new extension(s) from crawl: {' '.join(crawl_exts)} — rescanning {base}{rst}"
+                                    )
+                                    self._scan_dir(base, extra_exts=crawl_exts, cancel_event=dir_cancel)
 
                     self._interrupt.poll()
                     if dir_cancel.is_set() and not self._stop.is_set():
