@@ -609,6 +609,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     mode_parser = builder_fn()
 
     if not rest_args or "--help" in rest_args or "-h" in rest_args:
+        print()
         mode_parser.print_help()
         sys.exit(0)
 
