@@ -145,14 +145,33 @@ def colorize_status(code: int, no_color: bool = False) -> str:
 
 def pretty_banner(no_color: bool = False) -> str:
     """Render the PathPlunderer ASCII banner with current version."""
+    import sys as _sys
+
     tw = shutil.get_terminal_size((100, 24)).columns
-    art = [
+    left_art = [
+        "█▀▀█ █▀▀█ ▀▀█▀▀ █  █",
+        "█▄▄█ █▄▄█   █   █▀▀█",
+        "█    █  █   █   █  █",
+    ]
+    right_art = [
+        "█▀▀█ █    █  █ █▄ █ █▀▀▄ █▀▀▀ █▀▀█ █▀▀▀ █▀▀█",
+        "█▄▄█ █    █  █ █ ▀█ █  █ █▀▀  █▄▄▀ █▀▀  █▄▄▀",
+        "█    █▄▄█ ▀▄▄▀ █  █ █▄▄▀ █▄▄▄ █  █ █▄▄▄ █  █",
+    ]
+    plain_fallback = [
         r"    ____        __  __    ____  __               __                     ",
         r"   / __ \____ _/ /_/ /_  / __ \/ /_  ______  ___/ /___  ________  _____ ",
         r"  / /_/ / __ `/ __/ __ \/ /_/ / / / / / __ \/ __  / _ \/ ___/ _ \/ ___/ ",
         r" / ____/ /_/ / /_/ / / / ____/ / /_/ / / / / /_/ /  __/ /  /  __/ /     ",
         r"/_/    \__,_/\__/_/ /_/_/   /_/\__,_/_/ /_/\__,_/\___/_/   \___/_/      ",
     ]
+
+    enc = getattr(_sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "█▀▄·".encode(enc)
+        unicode_ok = True
+    except (LookupError, UnicodeEncodeError):
+        unicode_ok = False
 
     use_color = (not no_color) and HAS_COLORAMA
 
@@ -162,41 +181,63 @@ def pretty_banner(no_color: bool = False) -> str:
         b = "\033[1m" if bright else ""
         return b + col + s + "\033[0m"
 
-    r_col = "\033[91m"
-    y_col = "\033[93m"
     c_col = "\033[96m"
     g_col = "\033[92m"
-    dim_col = "\033[2m"
-    w_col = "\033[97m"
+    b_col = "\033[94m"
+    y_col = "\033[93m"
+    r_col = "\033[91m"
     m_col = "\033[95m"
+    w_col = "\033[97m"
+    dim_col = "\033[2m"
 
-    art_out = []
-    for line, col in zip(art, [y_col, c_col, r_col, r_col, y_col]):
-        centered = line.center(tw)
-        art_out.append(_col(centered, col, bright=True) if use_color else centered)
+    art_out: List[str] = []
+    if unicode_ok:
+        gap = "   "
+        for l_part, r_part in zip(left_art, right_art):
+            plain_row = l_part + gap + r_part
+            pad = " " * max(0, (tw - len(plain_row)) // 2)
+            if use_color:
+                art_out.append(pad + _col(l_part, c_col, True) + gap + _col(r_part, w_col, True))
+            else:
+                art_out.append(pad + plain_row)
+    else:
+        for line in plain_fallback:
+            pad = " " * max(0, (tw - len(line)) // 2)
+            art_out.append(pad + (_col(line, c_col, True) if use_color else line))
 
-    name_ver = f"PathPlunderer  v{VERSION}"
-    tagline_plain = f"{name_ver}  |  by {AUTHOR}"
+    sep_char = "·" if unicode_ok else "|"
+    ver_str = f"v{VERSION}"
+    tagline_plain = f"PathPlunderer  {ver_str}  |  by {AUTHOR}"
     tagline_pad = " " * max(0, (tw - len(tagline_plain)) // 2)
 
-    modes_plain = "dir  ·  subdomain  ·  vhost  ·  fuzz  ·  cloud  ·  xmlrpc"
+    modes_sep = f"  {sep_char}  "
+    mode_items = [
+        ("dir", g_col),
+        ("subdomain", m_col),
+        ("vhost", b_col),
+        ("fuzz", y_col),
+        ("cloud", c_col),
+        ("xmlrpc", r_col),
+    ]
+    modes_plain = modes_sep.join(name for name, _ in mode_items)
+    modes_pad = " " * max(0, (tw - len(modes_plain)) // 2)
+
     if not use_color:
-        modes_line = modes_plain.center(tw)
         tagline_line = tagline_pad + tagline_plain
+        modes_line = modes_pad + modes_plain
     else:
-        parts = modes_plain.split("  ·  ")
-        mode_colors = [c_col, g_col, c_col, g_col, c_col, m_col]
-        sep = _col("  ·  ", dim_col)
-        colored_modes = sep.join(_col(p, col, True) for p, col in zip(parts, mode_colors))
-        modes_line = " " * max(0, (tw - len(modes_plain)) // 2) + colored_modes
         tagline_line = (
             tagline_pad
-            + _col(name_ver, r_col, True)
+            + _col("PathPlunderer", w_col, True)
+            + "  "
+            + _col(ver_str, c_col, True)
             + _col("  |  ", dim_col)
-            + _col(f"by {AUTHOR}", w_col)
+            + _col(f"by {AUTHOR}", dim_col)
         )
+        colored_sep = _col(modes_sep, dim_col)
+        modes_line = modes_pad + colored_sep.join(_col(name, col, True) for name, col in mode_items)
 
-    return "\n" + "\n".join(art_out) + "\n" + tagline_line + "\n" + modes_line + "\n"
+    return "\n" + "\n".join(art_out) + "\n\n" + tagline_line + "\n" + modes_line + "\n"
 
 
 def mode_header(mode_name: str, color: str, desc: str, no_color: bool = False) -> str:
