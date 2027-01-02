@@ -205,39 +205,24 @@ def pretty_banner(no_color: bool = False) -> str:
             pad = " " * max(0, (tw - len(line)) // 2)
             art_out.append(pad + (_col(line, c_col, True) if use_color else line))
 
-    sep_char = "·" if unicode_ok else "|"
     ver_str = f"v{VERSION}"
-    tagline_plain = f"PathPlunderer  {ver_str}  |  by {AUTHOR}"
+    subtitle = "Web Recon & Attack Surface Discovery"
+    tagline_plain = f"{subtitle}  |  {ver_str}  |  by {AUTHOR}"
     tagline_pad = " " * max(0, (tw - len(tagline_plain)) // 2)
-
-    modes_sep = f"  {sep_char}  "
-    mode_items = [
-        ("dir", g_col),
-        ("subdomain", m_col),
-        ("vhost", b_col),
-        ("fuzz", y_col),
-        ("cloud", c_col),
-        ("xmlrpc", r_col),
-    ]
-    modes_plain = modes_sep.join(name for name, _ in mode_items)
-    modes_pad = " " * max(0, (tw - len(modes_plain)) // 2)
 
     if not use_color:
         tagline_line = tagline_pad + tagline_plain
-        modes_line = modes_pad + modes_plain
     else:
         tagline_line = (
             tagline_pad
-            + _col("PathPlunderer", w_col, True)
-            + "  "
+            + _col(subtitle, w_col)
+            + _col("  |  ", dim_col)
             + _col(ver_str, c_col, True)
             + _col("  |  ", dim_col)
             + _col(f"by {AUTHOR}", dim_col)
         )
-        colored_sep = _col(modes_sep, dim_col)
-        modes_line = modes_pad + colored_sep.join(_col(name, col, True) for name, col in mode_items)
 
-    return "\n" + "\n".join(art_out) + "\n\n" + tagline_line + "\n" + modes_line + "\n"
+    return "\n" + "\n".join(art_out) + "\n\n" + tagline_line + "\n"
 
 
 def mode_header(mode_name: str, color: str, desc: str, no_color: bool = False) -> str:
