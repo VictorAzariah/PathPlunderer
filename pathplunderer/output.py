@@ -235,7 +235,7 @@ def mode_header(mode_name: str, color: str, desc: str, no_color: bool = False) -
         + "\n"
         + f"  {label}  —  {desc}\n"
         + divider(no_color=no_color)
-        + "\n"
+        + "\n\n"
     )
 
 
