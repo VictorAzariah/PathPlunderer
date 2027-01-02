@@ -180,6 +180,7 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--list-dir", action="store_true", dest="list_dir", default=False, help="Enumerate and HEAD-check every file inside open directory listings found during scan")
     g.add_argument("--param-mine", action="store_true", dest="param_mine", default=False, help="Collect all params across all HTTP methods (with method, file & line, incl. browser Sources) + safe active hidden-param discovery  (OFF by default)")
     g.add_argument("--no-vuln-params", action="store_false", dest="vuln_params", default=True, help="Disable passive vulnerable-parameter detection across crawled & browser Sources files  (ON by default; no exploit payloads)")
+    g.add_argument("--no-js-versions", action="store_false", dest="detect_js_versions", default=True, help="Disable automatic JS library/framework version detection (jQuery, Angular, Next.js, React, Vue, etc.)  (ON by default)")
     g.add_argument("--crawl-secrets-only", action="store_true", dest="crawl_secrets_only", default=False, help="Skip dirbusting, probing, 403 bypass, param-mine, and Wayback — ONLY crawl (plus browser Sources/source maps unless disabled) and find secrets")
     g.add_argument("--no-secrets", action="store_false", dest="extract_secrets", default=True, help="Disable response-body secret/credential extraction  (secrets is ON by default)")
     g.add_argument("--wp-detect", action="store_true", dest="wp_detect", default=False, help="Detect WordPress theme/plugin names and versions from HTML during crawl")
@@ -522,6 +523,7 @@ def _print_root_help(no_color: bool = False) -> None:
     tqdm.write("    --cw quick               Load deduplicated RAFT-medium wordlists (excludes small.txt)")
     tqdm.write("    --crawl-secrets-only     Skip dirbust/probe/bypass/wayback — crawl & find secrets ONLY")
     tqdm.write("    --no-vuln-params         Disable default-ON passive XSS/SQLi/SSRF/LFI/XXE/etc. param audit")
+    tqdm.write("    --no-js-versions         Disable default-ON JS library version detection (jQuery/React/Angular/Next.js/etc.)")
     tqdm.write("    --no-probe / --no-secrets  Disable default-ON probing or passive secrets extraction")
     tqdm.write("    --no-browser             Disable default-ON headless Chromium/CDP browser Sources discovery")
     tqdm.write("    --browser-settle SEC     Settle wait after page load for dynamic chunks (default: 1.5s)")
@@ -781,6 +783,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 no_redirect=args.no_redirect,
                 param_mine=args.param_mine,
                 vuln_params=args.vuln_params,
+                detect_js_versions=args.detect_js_versions,
                 crawl_secrets_only=args.crawl_secrets_only,
                 crawl=args.crawl,
                 rate_limit=args.rate_limit,

@@ -109,6 +109,8 @@ class RecursiveCrawler:
         discovered_exts: Optional[Set[str]] = None,
         pending_secret_urls: Optional[List[Tuple[str, str]]] = None,
         crawled_page_bodies: Optional[List[Tuple[str, str]]] = None,
+        on_body: Optional[Callable[[str, str], None]] = None,
+        on_sourcemap_paths: Optional[Callable[[str, List[str]], None]] = None,
         no_color: bool = False,
         stop_event: Optional[threading.Event] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -147,6 +149,8 @@ class RecursiveCrawler:
         self.discovered_exts = discovered_exts if discovered_exts is not None else set()
         self.pending_secret_urls = pending_secret_urls if pending_secret_urls is not None else []
         self.crawled_page_bodies = crawled_page_bodies if crawled_page_bodies is not None else []
+        self.on_body = on_body
+        self.on_sourcemap_paths = on_sourcemap_paths
         self.no_color = no_color
         self._stop = stop_event or threading.Event()
         self._cancel = cancel_event
@@ -310,6 +314,13 @@ class RecursiveCrawler:
             with self._lock:
                 for orig_path, orig_content in sm.sources_content:
                     self.crawled_page_bodies.append((f"{map_url} -> {orig_path}", orig_content))
+
+        if self.on_sourcemap_paths is not None and sm.sources:
+            self.on_sourcemap_paths(map_url, list(sm.sources))
+        if self.on_body is not None:
+            for orig_path, orig_content in sm.sources_content:
+                if orig_content:
+                    self.on_body(f"{map_url} -> {orig_path}", orig_content)
 
         next_depth = task.depth + 1
         can_queue_children = self.max_depth <= 0 or next_depth <= self.max_depth
@@ -498,6 +509,9 @@ class RecursiveCrawler:
         if self.do_extract_secrets and sc < 400 and bt:
             with self._lock:
                 self.pending_secret_urls.append((task.url, bt))
+
+        if self.on_body is not None and sc < 400 and bt:
+            self.on_body(task.url, bt)
 
         if self.wp_detect and bt and not is_css_resp:
             detect_wp_assets(task.url, bt, self.no_color)

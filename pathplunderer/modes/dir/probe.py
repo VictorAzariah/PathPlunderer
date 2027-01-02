@@ -43,6 +43,7 @@ class ProbeRunner:
         dont_scan: Optional[List[str]] = None,
         do_extract_secrets: bool = False,
         all_secrets: Optional[List[Dict[str, Any]]] = None,
+        on_body: Optional[Callable[[str, str], None]] = None,
         no_color: bool = False,
         stop_event: Optional[threading.Event] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -61,6 +62,7 @@ class ProbeRunner:
         self.dont_scan = dont_scan or []
         self.do_extract_secrets = do_extract_secrets
         self.all_secrets = all_secrets if all_secrets is not None else []
+        self.on_body = on_body
         self.no_color = no_color
         self._stop = stop_event or threading.Event()
         self._cancel = cancel_event
@@ -220,7 +222,9 @@ class ProbeRunner:
                 found += 1
             self.on_result(result, "")
 
-            if self.do_extract_secrets and sc < 400 and body:
+            if self.on_body is not None and sc < 400 and body:
+                self.on_body(url, body)
+            elif self.do_extract_secrets and sc < 400 and body:
                 secrets = extract_secrets(url, body)
                 if secrets:
                     added: List[Dict[str, Any]] = []

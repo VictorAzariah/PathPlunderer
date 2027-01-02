@@ -83,6 +83,8 @@ Most directory brute-forcers force an awkward trade-off: tools like **Gobuster**
 Instead of piping output between five unrelated scripts, PathPlunderer executes the full recon chain automatically when requested:
 - **Probe (ON by default, disable via `--no-probe`)**: Checks a curated, categorized sensitive-file collection (`env_and_config`, `deployment_and_framework`, `source_control`, `backups_and_archives`, `api_and_schema`, `debug_and_diagnostics`, `app_metadata`) across all discovered non-listing directories (capped safely at 100 directories) plus asset-derived paths, labeling `dir:` and `file:` in results.
 - **`--bypass-403` / `--bypass-only`**: Runs 100+ path, encoding, method, IIS/Tomcat/Spring Boot, and CDN header bypass variations automatically on `403` hits.
+- **Live Simultaneous Crawl-Time Analysis**: As each response, asset, source map, `sourcesContent` file, probe hit, or browser Sources resource arrives, PathPlunderer immediately runs **endpoint/asset discovery, secrets detection, passive vulnerable-parameter detection, and JS library version detection** concurrently in real time (zero duplicate re-analysis; prints `[SECRET]`, `[VULN-PARAM]`, and `[JS-VERSION]` live while crawling).
+- **Default-ON JS Library & Framework Version Detection (disable ONLY via `--no-js-versions`)**: Automatically detects versions of **jQuery, jQuery UI, jQuery Migrate, Angular, AngularJS, React, React DOM, Next.js, Nuxt.js, Vue.js, Bootstrap, Lodash, Moment.js, Axios, Popper.js, D3.js, Chart.js, Handlebars, DOMPurify, CryptoJS, Socket.IO, Three.js, HTMX, Alpine.js, Svelte, DataTables, TinyMCE, CKEditor, and more** from filenames, CDN URLs, banners, runtime properties, HTML `ng-version`/`<meta name="generator">`, `package.json`, and source-map `node_modules/<pkg>@<ver>` paths — always reporting the **exact file and line number** (exported in JSON as `js_versions` / `js_versions_summary`).
 - **Default-ON Passive Vulnerable-Parameter Audit (disable ONLY via `--no-vuln-params`)**: Automatically analyzes crawled pages, HTML `<form>` & `htmx` attributes, JS/TS `fetch`/`Request`/`axios`/`HttpClient`/`ky`/`jQuery`/`XHR`/`URLSearchParams`/`GraphQL` calls (brace-balanced, comment-masked, ES6 shorthand & nested JSON aware), OpenAPI/Swagger specs (with `$ref`, `allOf`/`oneOf`/`anyOf` & exact line numbers), **headless browser Sources**, and **recovered source-map `sourcesContent`** (even with `--no-secrets`) across all HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.) — flagging candidate parameters for **`XSS`, `SQLi`, `SSRF`, `LFI/Path Traversal`, `Open Redirect`, `IDOR/BOLA`, `CMDi`, `SSTI`, `XXE`, and `Auth/Privilege`** with exact `source_file:line` provenance and zero exploit payloads or extra HTTP requests.
 - **`--crawl-secrets-only`**: Skips wordlist dirbusting, sensitive-file probing, 403 bypass, param-mine, and Wayback — runs only recursive crawling (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports, source maps), headless browser Sources discovery (unless `--no-browser`), passive secrets detection, and default-ON passive vulnerable-parameter detection (unless `--no-vuln-params`).
 - **`--param-mine` (OFF by default)**: Collects **all** parameters across **all** HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `HEADER`) from crawled files, **browser Sources**, and source maps — explicitly reporting **method, file, and line** — and then runs safe active differential probing (`GET`, `POST` form, `POST` JSON, `HEADER`) with cache-busters and reflection detection.
@@ -113,6 +115,7 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 | **All-Directory Sensitive-File Probing** (curated `KNOWN_PATHS`) | ✅ Default ON (`--no-probe`) | ❌ | ❌ | ❌ | ❌ |
 | **Passive Secrets Scanning** (API/Firebase/AES Key+IV/Base64/usernames/passwords) | ✅ Default ON (`--no-secrets`) | ❌ | ❌ | ❌ | ❌ |
 | **Passive Vulnerable-Parameter Audit** (XSS/SQLi/SSRF/LFI/Redirect/IDOR/CMDi/SSTI/XXE/Auth across all HTTP methods + browser Sources & source maps) | ✅ Default ON (`--no-vuln-params`) | ❌ | ❌ | ❌ | ❌ |
+| **Live JS Library Version Detection** (jQuery, Angular, Next.js, React, Vue, etc. with exact file:line) | ✅ Default ON (`--no-js-versions`) | ❌ | ❌ | ❌ | ❌ |
 | **Soft-404 / Wildcard Filtering & `429`/`503` Backoff** | ✅ Built-in | ⚠️ Basic | ✅ Built-in | ⚠️ Auto-calibrate | ✅ Auto-calibrate |
 | **403 Bypass, Param Miner, Wayback & Open Dir Listing** | ✅ Built-in | ❌ | ❌ | ❌ | ❌ |
 | **Interactive `Ctrl+C` Control & Smart Static-Skip** | ✅ Skip dir / quit / continue | ❌ Aborts | ⚠️ Pause / quit | ❌ Aborts | ⚠️ Cancel / menu |
@@ -336,7 +339,7 @@ pathplunderer -m dir -u https://target.com --crawl-secrets-only
 
 # Disable default-ON browser discovery, probe, secrets, vuln-params, or source-map inspection
 # (legacy --browser-assets alias is still accepted; last flag wins with --no-browser)
-pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-vuln-params --no-sourcemaps
+pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-vuln-params --no-js-versions --no-sourcemaps
 
 # Custom status-code filter (overrides default 200-399,401,403,500-599 across dirbust, crawl & probe)
 pathplunderer -m dir -u https://target.com -s 200,301,403
@@ -518,14 +521,14 @@ PathPlunderer/
 │   │   ├── secrets.py          # Enhanced passive secrets, Firebase, AES key/IV, Base64 & location-aware dedup
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
-│       ├── dir/                # scanner, recursion, crawler, browser_sources, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, param_audit, interrupt
+│       ├── dir/                # scanner, recursion, crawler, browser_sources, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, param_audit, js_versions, interrupt
 │       ├── subdomain.py        # DNS subdomain enumeration
 │       ├── vhost.py            # Virtual host discovery
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 112 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 115 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

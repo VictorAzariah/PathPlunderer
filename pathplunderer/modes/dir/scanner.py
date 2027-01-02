@@ -49,7 +49,13 @@ from ...core.response_analyzer import (
     format_status_codes,
     lister,
 )
-from ...core.secrets import deduplicate_secrets, extract_secrets, redact_secret, summarize_secrets
+from ...core.secrets import (
+    deduplicate_secrets,
+    extract_secrets,
+    redact_secret,
+    secret_dedup_key,
+    summarize_secrets,
+)
 from ...core.url_utils import (
     canonical_dir_url,
     canonicalize_url,
@@ -98,6 +104,11 @@ from .endpoint_discovery import (
 )
 from .filtering import ResponseFilter
 from .interrupt import InterruptController
+from .js_versions import (
+    detect_js_library_versions,
+    detect_js_versions_from_sourcemap_paths,
+    summarize_js_versions,
+)
 from .param_audit import VULN_PARAM_CATEGORIES, audit_vulnerable_parameters, summarize_vuln_params
 from .probe import ProbeRunner
 from .recursion import RecursionManager
@@ -160,6 +171,7 @@ class PathPlunderer:
         no_redirect: bool = False,
         param_mine: bool = False,
         vuln_params: bool = True,
+        detect_js_versions: bool = True,
         crawl_secrets_only: bool = False,
         crawl: bool = True,
         rate_limit: float = DEFAULT_RATE_LIMIT,
@@ -299,6 +311,8 @@ class PathPlunderer:
         self.crawl_secrets_only = bool(crawl_secrets_only)
         self.vuln_params = bool(vuln_params)
         self.vuln_params_findings: List[Dict[str, Any]] = []
+        self.detect_js_versions = bool(detect_js_versions)
+        self.js_versions: List[Dict[str, Any]] = []
         self.bypass_403 = False if self.crawl_secrets_only else bypass_403
         self.bypass_only = bypass_only
         self.bypass_urls = bypass_urls or []
@@ -407,6 +421,11 @@ class PathPlunderer:
         self.filter_similar_body: Optional[bytes] = None
 
         self._lock = threading.Lock()
+        self._live_lock = threading.Lock()
+        self._live_analyzed_keys: Set[Tuple[str, int]] = set()
+        self._live_secret_keys: Set[Tuple[str, int, str]] = set()
+        self._live_vuln_param_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._live_js_version_keys: Set[Tuple[str, str, str]] = set()
         self._print_lock = threading.Lock()
         self.auth: Any = None
         self.start_time = 0.0
@@ -1013,6 +1032,9 @@ class PathPlunderer:
                 self._crawl_page_bodies.append((result.url, bt))
                 self._dir_prefetched_resps.append((result.url, resp, base))
 
+        if resp.status_code < 400 and bt and not redirect_is_listing:
+            self._analyze_body_live(result.url, bt)
+
             if self.collect_exts:
                 if "." in filename:
                     self.discovered_exts.add("." + filename.rsplit(".", 1)[-1])
@@ -1239,6 +1261,170 @@ class PathPlunderer:
             deduped.append(norm_d)
         return sorted(deduped)
 
+    def _merge_vuln_param(self, item: Dict[str, Any]) -> bool:
+        """Merge a vuln-param candidate thread-safely; return True if newly discovered."""
+        conf_rank = {"low": 1, "medium": 2, "high": 3}
+        key = (
+            str(item.get("method") or "GET").upper(),
+            str(item.get("endpoint") or "").lower(),
+            str(item.get("parameter") or "").lower(),
+        )
+        with self._live_lock:
+            existing = self._live_vuln_param_map.get(key)
+            if existing is not None:
+                for c in item.get("categories") or ():
+                    if c not in existing["categories"]:
+                        existing["categories"].append(c)
+                for src in item.get("sources") or ():
+                    if src not in existing["sources"]:
+                        existing["sources"].append(src)
+                if conf_rank.get(str(item.get("confidence")), 0) > conf_rank.get(str(existing.get("confidence")), 0):
+                    existing["confidence"] = item["confidence"]
+                if int(existing.get("line", 1)) <= 1 and int(item.get("line", 1)) > 1:
+                    existing["line"] = item["line"]
+                if item.get("from_source_map") and not existing.get("from_source_map"):
+                    existing["from_source_map"] = True
+                    existing["original_source_path"] = item.get("original_source_path", "")
+                    existing["source_file"] = item.get("source_file", existing["source_file"])
+                return False
+            self._live_vuln_param_map[key] = dict(item)
+            self.vuln_params_findings.append(self._live_vuln_param_map[key])
+            return True
+
+    def _record_js_version_hits(self, hits: List[Dict[str, Any]]) -> None:
+        if not hits:
+            return
+        new_hits: List[Dict[str, Any]] = []
+        with self._live_lock:
+            for h in hits:
+                jk = (
+                    str(h.get("library") or "").lower(),
+                    str(h.get("version") or ""),
+                    str(h.get("source_file") or "").lower(),
+                )
+                if jk in self._live_js_version_keys:
+                    continue
+                self._live_js_version_keys.add(jk)
+                self.js_versions.append(h)
+                new_hits.append(h)
+        if not new_hits:
+            return
+        blu = "" if self.no_color else Fore.CYAN
+        yel = "" if self.no_color else Fore.YELLOW
+        rst = "" if self.no_color else Fore.RESET
+        for h in new_hits:
+            sm_tag = " [from source map]" if h.get("from_source_map") else ""
+            msg = (
+                f"  [JS-VERSION] {h['library']} {h['version']}  "
+                f"→ {h['source_file']}:{h['line']}  ({h['detection_method']}){sm_tag}"
+            )
+            tqdm.write(f"{blu}{msg}{rst}")
+            self._log(msg)
+
+    def _analyze_sourcemap_paths_live(self, map_url: str, sources: List[str]) -> None:
+        if not self.detect_js_versions or not sources:
+            return
+        try:
+            hits = detect_js_versions_from_sourcemap_paths(map_url, sources)
+            self._record_js_version_hits(hits)
+        except Exception:
+            if self.debug:
+                import traceback
+                traceback.print_exc()
+
+    def _analyze_body_live(self, source_url: str, body: str) -> None:
+        """Run secrets, vuln-params, and JS-version detection simultaneously as each file arrives."""
+        if not source_url or (not body and not self.detect_js_versions):
+            return
+        body_str = body if isinstance(body, str) else ""
+        a_key = (source_url, len(body_str))
+        with self._live_lock:
+            if a_key in self._live_analyzed_keys:
+                return
+            self._live_analyzed_keys.add(a_key)
+
+        prov = self._secret_provenance.get(source_url, {})
+        src_file_hint = prov.get("original_source_path") or (
+            source_url.split(" -> ", 1)[1].strip() if " -> " in source_url else None
+        )
+
+        # 1. Live Secrets Detection
+        if self.do_extract_secrets and body_str:
+            extracted = extract_secrets(
+                source_url,
+                body_str,
+                source_file=src_file_hint,
+                target_url=prov.get("target_url") or self.url,
+                resource_url=prov.get("resource_url"),
+                original_source_path=prov.get("original_source_path"),
+                from_source_map=prov.get("from_source_map"),
+                source_map_url=prov.get("source_map_url"),
+            )
+            if extracted:
+                new_secs: List[Dict[str, Any]] = []
+                with self._live_lock:
+                    if not self._live_secret_keys and self.all_secrets:
+                        for ex in self.all_secrets:
+                            self._live_secret_keys.add(secret_dedup_key(ex))
+                    for s in extracted:
+                        sk = secret_dedup_key(s)
+                        if sk in self._live_secret_keys:
+                            continue
+                        self._live_secret_keys.add(sk)
+                        self.all_secrets.append(s)
+                        new_secs.append(s)
+                if new_secs:
+                    red = "" if self.no_color else Fore.RED
+                    yel = "" if self.no_color else Fore.YELLOW
+                    rst = "" if self.no_color else Fore.RESET
+                    for s in new_secs:
+                        cls = str(s.get("classification") or "")
+                        conf = str(s.get("confidence") or "")
+                        method = str(s.get("detection_method") or "")
+                        preview = str(s.get("redacted_value") or redact_secret(str(s.get("value") or ""), cls))
+                        tags = ", ".join(t for t in (conf, cls, method) if t)
+                        sm_tag = " [from source map]" if s.get("from_source_map") else ""
+                        line_out = f"  [SECRET] [{s['type']}] ({tags}) {preview[:140]}{sm_tag}"
+                        loc_out = f"    Source: {s.get('source_file', source_url)}:{s.get('line', 1)}  ({source_url})"
+                        tqdm.write(f"{red}{line_out}{rst}")
+                        tqdm.write(f"{yel}{loc_out}{rst}")
+                        self._log(line_out)
+                        self._log(loc_out)
+            br_res = self._browser_resource_index.get(source_url)
+            if br_res is not None:
+                br_res.analyzed = True
+
+        # 2. Live Passive Vulnerable-Parameter Detection
+        if self.vuln_params and body_str:
+            vp_hits = audit_vulnerable_parameters(
+                target_url=self.url,
+                page_bodies=[(source_url, body_str)],
+                secret_provenance=self._secret_provenance,
+            )
+            if vp_hits:
+                mag = "" if self.no_color else Fore.MAGENTA
+                rst = "" if self.no_color else Fore.RESET
+                for vp in vp_hits:
+                    if self._merge_vuln_param(vp):
+                        cats_str = ", ".join(vp["categories"])
+                        sm_tag = " [from source map]" if vp.get("from_source_map") else ""
+                        msg = (
+                            f"  [VULN-PARAM] [{cats_str}] ({vp['confidence']}) "
+                            f"{vp['method']} {vp['endpoint']}  param={vp['parameter']}  "
+                            f"({vp['source_file']}:{vp['line']}){sm_tag}"
+                        )
+                        tqdm.write(f"{mag}{msg}{rst}")
+                        self._log(msg)
+
+        # 3. Live JS Library & Framework Version Detection
+        if self.detect_js_versions:
+            js_hits = detect_js_library_versions(
+                source_url,
+                body_str,
+                secret_provenance=self._secret_provenance,
+            )
+            self._record_js_version_hits(js_hits)
+
     def _run_crawl_from_seeds(
         self,
         seed_urls: List[CrawlTask],
@@ -1281,6 +1467,8 @@ class PathPlunderer:
             discovered_exts=self.discovered_exts,
             pending_secret_urls=self._pending_secret_urls,
             crawled_page_bodies=self._crawl_page_bodies,
+            on_body=self._analyze_body_live,
+            on_sourcemap_paths=self._analyze_sourcemap_paths_live,
             no_color=self.no_color,
             stop_event=self._stop,
             cancel_event=cancel_event,
@@ -1476,6 +1664,8 @@ class PathPlunderer:
                     case_sensitive_paths=self.case_sensitive_paths,
                 )
                 self._handle_directory_listing(listing, self.url, "root")
+            elif init_bt:
+                self._analyze_body_live(self.url, init_bt)
 
         try:
             while not self._stop.is_set():
@@ -1703,13 +1893,16 @@ class PathPlunderer:
                                 self._crawl_page_bodies.append((bres.url, bres.body))
                                 if self.do_extract_secrets:
                                     self._pending_secret_urls.append((bres.url, bres.body))
-                                if self.do_extract_secrets or self.vuln_params or self.param_mine:
+                                if self.do_extract_secrets or self.vuln_params or self.param_mine or self.detect_js_versions:
                                     self._secret_provenance[bres.url] = {
                                         "target_url": self.url,
                                         "resource_url": bres.url,
                                         "original_source_path": "",
                                         "from_source_map": False,
                                     }
+                            self._analyze_body_live(bres.url, bres.body)
+                        elif self.detect_js_versions and bres.url:
+                            self._analyze_body_live(bres.url, "")
                         if bres.status_code in self.codes or (bres.status_code == 0 and bres.downloaded):
                             sc_out = bres.status_code or 200
                             note_parts = ["BROWSER", bres.origin_source.upper()]
@@ -1732,16 +1925,18 @@ class PathPlunderer:
                                 print_line=True,
                             )
 
-                    # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) into secrets & param pipelines
+                    # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) live
+                    if br_report.original_sources:
+                        self._analyze_sourcemap_paths_live(self.url, br_report.original_sources)
                     for sres in br_report.recovered_sources:
                         self._browser_resource_index[sres.url] = sres
                         if sres.downloaded and sres.body:
                             with self._lock:
                                 if self.do_extract_secrets:
                                     self._pending_secret_urls.append((sres.url, sres.body))
-                                if self.vuln_params or self.param_mine:
+                                if self.vuln_params or self.param_mine or self.detect_js_versions:
                                     self._crawl_page_bodies.append((sres.url, sres.body))
-                                if self.do_extract_secrets or self.vuln_params or self.param_mine:
+                                if self.do_extract_secrets or self.vuln_params or self.param_mine or self.detect_js_versions:
                                     self._secret_provenance[sres.url] = {
                                         "target_url": self.url,
                                         "resource_url": sres.parent_map_url or sres.url,
@@ -1749,6 +1944,7 @@ class PathPlunderer:
                                         "from_source_map": True,
                                         "source_map_url": sres.parent_map_url,
                                     }
+                            self._analyze_body_live(sres.url, sres.body)
                         if sres.origin_source == "source_map_http" and sres.downloaded:
                             self.registry.mark_requested(sres.url)
                             self._record_and_print_result(
@@ -1821,10 +2017,12 @@ class PathPlunderer:
                                 bt = getattr(resp, "text", "") or ""
                                 ct = (resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else "").split(";", 1)[0].strip()
                                 redir = resp.headers.get("Location", "") if resp.status_code in (301, 302, 303, 307, 308) else ""
-                                if self.do_extract_secrets and resp.status_code < 400 and bt:
+                                if resp.status_code < 400 and bt:
                                     with self._lock:
-                                        self._pending_secret_urls.append((ep_u, bt))
+                                        if self.do_extract_secrets:
+                                            self._pending_secret_urls.append((ep_u, bt))
                                         self._crawl_page_bodies.append((ep_u, bt))
+                                    self._analyze_body_live(ep_u, bt)
                                 self._record_and_print_result(
                                     ScanResult(
                                         url=ep_u,
@@ -1879,6 +2077,7 @@ class PathPlunderer:
                     dont_scan=self.dont_scan,
                     do_extract_secrets=self.do_extract_secrets,
                     all_secrets=self.all_secrets,
+                    on_body=self._analyze_body_live,
                     no_color=self.no_color,
                     stop_event=self._stop,
                     cancel_event=probe_cancel,
@@ -2004,8 +2203,14 @@ class PathPlunderer:
                     if br_res is not None:
                         br_res.analyzed = True
 
+                with self._lock:
+                    pending_remaining = [
+                        (u, b)
+                        for u, b in self._pending_secret_urls
+                        if (u, len(b)) not in self._live_analyzed_keys
+                    ]
                 run_secrets_pass(
-                    pending_secret_urls=self._pending_secret_urls,
+                    pending_secret_urls=pending_remaining,
                     all_secrets=self.all_secrets,
                     no_color=self.no_color,
                     stop_event=self._stop,
@@ -2043,17 +2248,29 @@ class PathPlunderer:
                 self._interrupt.end_scope(sec_cancel)
                 sec_cancel.set()
 
-        # PHASE 4b — Passive vulnerable-parameter audit (ON by default; disable via --no-vuln-params)
+        # PHASE 4b — Finalize passive vulnerable-parameter audit (merge URL query & active param_mine hits + any unanalyzed body)
         if self.vuln_params and not self._stop.is_set():
             vp_bodies: List[Tuple[str, str]] = []
             with self._lock:
-                vp_bodies.extend(self._pending_secret_urls)
-                vp_bodies.extend(self._crawl_page_bodies)
-            self.vuln_params_findings = audit_vulnerable_parameters(
+                for u, b in self._pending_secret_urls + self._crawl_page_bodies:
+                    if b and (u, len(b)) not in self._live_analyzed_keys:
+                        vp_bodies.append((u, b))
+            extra_vp = audit_vulnerable_parameters(
                 target_url=self.url,
                 results=self.results,
                 page_bodies=vp_bodies,
                 secret_provenance=self._secret_provenance,
+            )
+            for vp in extra_vp:
+                self._merge_vuln_param(vp)
+            conf_rank = {"low": 1, "medium": 2, "high": 3}
+            self.vuln_params_findings.sort(
+                key=lambda item: (
+                    -conf_rank.get(str(item.get("confidence")), 0),
+                    str(item.get("endpoint") or ""),
+                    str(item.get("method") or ""),
+                    str(item.get("parameter") or "").lower(),
+                )
             )
 
         # PHASE 5 — Wayback Machine
@@ -2153,7 +2370,8 @@ class PathPlunderer:
             ("Wayback", "ON" if (self.wayback or self.wayback_only) else "OFF"),
             ("Probe", "ON" if self.probe else "OFF"),
             ("Secrets", "ON" if self.do_extract_secrets else "OFF"),
-            ("Vuln Params", "ON (passive)" if self.vuln_params else "OFF"),
+            ("Vuln Params", "ON (passive, live)" if self.vuln_params else "OFF"),
+            ("JS Versions", "ON (live)" if self.detect_js_versions else "OFF"),
             ("Param Miner", "ON" if self.param_mine else "OFF"),
         ]
         if self.crawl_secrets_only:
@@ -2280,6 +2498,17 @@ class PathPlunderer:
                 )
                 tqdm.write(f"{yel}      → {vp['source_file']}:{vp['line']}  ({srcs_str}){rst}")
 
+        js_ver_summary = summarize_js_versions(self.js_versions)
+        if self.detect_js_versions and self.js_versions:
+            cyn_h = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+            blu = "" if self.no_color else Fore.CYAN
+            yel = "" if self.no_color else Fore.YELLOW
+            tqdm.write(f"{cyn_h}\n  [JS Library Versions]{rst_all}")
+            tqdm.write(f"  Unique Library Versions : {js_ver_summary['unique_library_versions']}  ({js_ver_summary['total_occurrences']} file occurrence(s))")
+            for jv in sorted(self.js_versions, key=lambda x: (str(x["library"]).lower(), str(x["version"]), str(x["source_file"]).lower())):
+                sm_tag = " [from source map]" if jv.get("from_source_map") else ""
+                tqdm.write(f"{blu}    {jv['library']} {jv['version']}  → {jv['source_file']}:{jv['line']}  ({jv['detection_method']}){sm_tag}{rst}")
+
         tqdm.write(f"\n  Total: {len(self.results)} results  |  Time: {elapsed:.2f}s")
         yel = "" if self.no_color else Fore.YELLOW
         grn = "" if self.no_color else Fore.GREEN
@@ -2306,6 +2535,8 @@ class PathPlunderer:
                 "secrets_summary": sec_counts,
                 "vuln_params": self.vuln_params_findings,
                 "vuln_params_summary": vp_summary,
+                "js_versions": self.js_versions,
+                "js_versions_summary": js_ver_summary,
                 "browser_discovery": (
                     {
                         "engine": self.browser_report.engine,
