@@ -98,6 +98,7 @@ from .endpoint_discovery import (
 )
 from .filtering import ResponseFilter
 from .interrupt import InterruptController
+from .param_audit import VULN_PARAM_CATEGORIES, audit_vulnerable_parameters, summarize_vuln_params
 from .probe import ProbeRunner
 from .recursion import RecursionManager
 
@@ -158,6 +159,8 @@ class PathPlunderer:
         list_dir: bool = False,
         no_redirect: bool = False,
         param_mine: bool = False,
+        vuln_params: bool = False,
+        crawl_secrets_only: bool = False,
         crawl: bool = True,
         rate_limit: float = DEFAULT_RATE_LIMIT,
         delay: float = 0.0,
@@ -222,7 +225,7 @@ class PathPlunderer:
         self.wordlist: List[str] = []
         self.quick_wordlist = bool(quick_wordlist)
         self.quick_wordlist_files: List[str] = []
-        skip_wordlist = bool(bypass_only or wayback_only or (wayback_all and not wayback))
+        skip_wordlist = bool(bypass_only or wayback_only or crawl_secrets_only or (wayback_all and not wayback))
         if self.quick_wordlist and not skip_wordlist:
             self.wordlist, q_paths = load_quick_wordlist(
                 offset=wordlist_offset,
@@ -293,23 +296,26 @@ class PathPlunderer:
         self.methods = methods.upper()
         self.data = data
         self.add_slash = add_slash
-        self.bypass_403 = bypass_403
+        self.crawl_secrets_only = bool(crawl_secrets_only)
+        self.vuln_params = bool(vuln_params)
+        self.vuln_params_findings: List[Dict[str, Any]] = []
+        self.bypass_403 = False if self.crawl_secrets_only else bypass_403
         self.bypass_only = bypass_only
         self.bypass_urls = bypass_urls or []
-        self.wayback = wayback
+        self.wayback = False if self.crawl_secrets_only else wayback
         self.wayback_only = wayback_only
-        self.wayback_all = wayback_all
+        self.wayback_all = False if self.crawl_secrets_only else wayback_all
         self.wayback_output = wayback_output
         self.wayback_filter_status = [int(s) for s in wayback_filter_status] if wayback_filter_status else []
-        self.do_extract_secrets = extract_secrets
+        self.do_extract_secrets = True if self.crawl_secrets_only else extract_secrets
         self.do_extract_links = extract_links
         self.wp_detect = wp_detect
         self.probe_paths = [normalize_context_path(p).rstrip("/") or "/" for p in (probe_paths or []) if p and p.strip()]
-        self.probe = bool(probe or self.probe_paths)
-        self.list_dir = list_dir
+        self.probe = False if self.crawl_secrets_only else bool(probe or self.probe_paths)
+        self.list_dir = False if self.crawl_secrets_only else list_dir
         self.no_redirect = no_redirect
-        self.param_mine = param_mine
-        self.crawl = crawl
+        self.param_mine = False if self.crawl_secrets_only else param_mine
+        self.crawl = True if self.crawl_secrets_only else crawl
         self.crawl_paths = [normalize_context_path(p).rstrip("/") or "/" for p in (crawl_paths or []) if p and p.strip()]
         self.case_sensitive_paths = case_sensitive_paths
         self.debug_recursion = debug_recursion
@@ -835,10 +841,13 @@ class PathPlunderer:
             if first_resp is not None:
                 self.wildcard_body = getattr(first_resp, "content", b"")
             codes_str = ",".join(map(str, sorted(self.wildcard_profile.status_codes)))
-            if not self.force:
+            if self.crawl_secrets_only:
+                tqdm.write(f"{yel}  [WARN] Wildcard/catch-all detected (→{codes_str}) — continuing in --crawl-secrets-only mode.{rst}")
+            elif not self.force:
                 tqdm.write(f"{yel}  [WARN] Wildcard detected (→{codes_str}). Use --force to scan anyway.{rst}")
                 return False
-            tqdm.write(f"{yel}  [WARN] Wildcard detected (→{codes_str}), --force enabled.{rst}")
+            else:
+                tqdm.write(f"{yel}  [WARN] Wildcard detected (→{codes_str}), --force enabled.{rst}")
 
         if self.filter_similar:
             r2 = self._request(session, "GET", self.filter_similar)
@@ -1483,22 +1492,23 @@ class PathPlunderer:
 
                 dir_cancel = self._interrupt.begin_scope("dir", base)
                 try:
-                    tqdm.write(f"{cyn}\n  [DIR] Scanning: {base}{rst}")
+                    if not self.crawl_secrets_only:
+                        tqdm.write(f"{cyn}\n  [DIR] Scanning: {base}{rst}")
                     results_before = len(self.results)
                     prefetch_before = len(self._dir_prefetched_resps)
                     words_before = set(self.discovered_words)
                     exts_before = set(self.discovered_exts)
 
-                    if self.wordlist and not self._interrupt.is_aborted(dir_cancel):
+                    if not self.crawl_secrets_only and self.wordlist and not self._interrupt.is_aborted(dir_cancel):
                         self._scan_dir(base, cancel_event=dir_cancel)
 
-                    if (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
+                    if not self.crawl_secrets_only and (self.collect_words or self.do_extract_links) and not self._interrupt.is_aborted(dir_cancel):
                         new_words = self.discovered_words - words_before
                         if new_words:
                             tqdm.write(f"{cyn}  [-g] {len(new_words)} new word(s) discovered — rescanning {base}{rst}")
                             self._scan_dir(base, extra_words=list(new_words), cancel_event=dir_cancel)
 
-                    if self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
+                    if not self.crawl_secrets_only and self.collect_exts and not self._interrupt.is_aborted(dir_cancel):
                         new_exts = [e for e in (self.discovered_exts - exts_before) if e not in self.exts]
                         if new_exts:
                             self.exts.extend(new_exts)
@@ -1630,6 +1640,9 @@ class PathPlunderer:
 
                 if self.save_state_file:
                     self._save_checkpoint(self.save_state_file)
+
+                if self.crawl_secrets_only:
+                    break
 
         except Exception as exc:
             if self.debug:
@@ -2018,6 +2031,19 @@ class PathPlunderer:
                 self._interrupt.end_scope(sec_cancel)
                 sec_cancel.set()
 
+        # PHASE 4b — Passive vulnerable-parameter audit (--vuln-params, OFF by default)
+        if self.vuln_params and not self._stop.is_set():
+            vp_bodies: List[Tuple[str, str]] = []
+            with self._lock:
+                vp_bodies.extend(self._pending_secret_urls)
+                vp_bodies.extend(self._crawl_page_bodies)
+            self.vuln_params_findings = audit_vulnerable_parameters(
+                target_url=self.url,
+                results=self.results,
+                page_bodies=vp_bodies,
+                secret_provenance=self._secret_provenance,
+            )
+
         # PHASE 5 — Wayback Machine
         if (self.wayback or self.wayback_all) and not self._stop.is_set():
             wb_cancel = self._interrupt.begin_scope("phase", "Wayback Machine")
@@ -2089,7 +2115,7 @@ class PathPlunderer:
 
         info: List[Tuple[str, str]] = [
             ("Target URL", self.url),
-            ("Wordlist", str(self.wordfile)),
+            ("Wordlist", "(skipped — crawl+secrets only)" if self.crawl_secrets_only else str(self.wordfile)),
             ("Threads", str(self.threads)),
             ("Extensions", ",".join(e.lstrip(".") for e in self.exts if e) or "(none)"),
             ("Status Codes", format_status_codes(self.codes)),
@@ -2100,7 +2126,9 @@ class PathPlunderer:
             ("Follow Redir", "YES" if self.follow_redirect else "no"),
             (
                 "Recursion",
-                f"SMART (depth={self.depth})"
+                "OFF (crawl+secrets only)"
+                if self.crawl_secrets_only
+                else f"SMART (depth={self.depth})"
                 if (not self.no_recursion and self.smart_recurse)
                 else f"FULL (depth={self.depth})"
                 if not self.no_recursion
@@ -2113,7 +2141,10 @@ class PathPlunderer:
             ("Wayback", "ON" if (self.wayback or self.wayback_only) else "OFF"),
             ("Probe", "ON" if self.probe else "OFF"),
             ("Secrets", "ON" if self.do_extract_secrets else "OFF"),
+            ("Vuln Params", "ON (passive)" if self.vuln_params else "OFF"),
         ]
+        if self.crawl_secrets_only:
+            info.insert(1, ("Mode", "CRAWL + SECRETS ONLY"))
         if self.crawl_paths:
             info.append(("Crawl Paths", ", ".join(self.crawl_paths)))
         if self.probe_paths:
@@ -2124,17 +2155,18 @@ class PathPlunderer:
         for k, v in info:
             tqdm.write(f"  {col(k.ljust(16), Fore.CYAN)}  {bold(v)}")
 
-        total_reqs = len(self.wordlist) * len(self.exts)
-        assumed_rps = max(self.threads * 0.8, 1)
-        eta_secs = total_reqs / assumed_rps
-        eta_str = (
-            f"~{eta_secs:.0f}s"
-            if eta_secs < 60
-            else f"~{eta_secs/60:.1f}m"
-            if eta_secs < 3600
-            else f"~{eta_secs/3600:.1f}h"
-        )
-        tqdm.write(f"  {col('ETA', Fore.CYAN).ljust(16 if nc else 24)}  {total_reqs} requests  {col(eta_str, Fore.YELLOW)}")
+        if not self.crawl_secrets_only:
+            total_reqs = len(self.wordlist) * len(self.exts)
+            assumed_rps = max(self.threads * 0.8, 1)
+            eta_secs = total_reqs / assumed_rps
+            eta_str = (
+                f"~{eta_secs:.0f}s"
+                if eta_secs < 60
+                else f"~{eta_secs/60:.1f}m"
+                if eta_secs < 3600
+                else f"~{eta_secs/3600:.1f}h"
+            )
+            tqdm.write(f"  {col('ETA', Fore.CYAN).ljust(16 if nc else 24)}  {total_reqs} requests  {col(eta_str, Fore.YELLOW)}")
         self._divider()
 
     def _print_summary(self) -> None:
@@ -2210,6 +2242,30 @@ class PathPlunderer:
             cyn = "" if self.no_color else Fore.CYAN
             tqdm.write(f"{cyn}  [SOURCE-MAPS] Discovered {len(self.source_map_sources)} original source path(s) from .map files{rst}")
 
+        vp_summary = summarize_vuln_params(self.vuln_params_findings)
+        if self.vuln_params:
+            cyn_h = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+            yel = "" if self.no_color else Fore.YELLOW
+            mag = "" if self.no_color else Fore.MAGENTA
+            rst = "" if self.no_color else Fore.RESET
+            tqdm.write(f"{cyn_h}\n  [Potential Vulnerable Parameters] (passive heuristic — not confirmed vulns){rst_all}")
+            tqdm.write(f"  Total Candidates        : {vp_summary['total']}")
+            for cat in VULN_PARAM_CATEGORIES:
+                cnt = vp_summary["by_category"].get(cat, 0)
+                if cnt > 0:
+                    tqdm.write(f"  {cat:<24}: {cnt}")
+            if vp_summary["by_method"]:
+                methods_str = ", ".join(f"{m}={c}" for m, c in vp_summary["by_method"].items())
+                tqdm.write(f"  HTTP Methods            : {methods_str}")
+            for vp in self.vuln_params_findings:
+                cats_str = ", ".join(vp["categories"])
+                srcs_str = ", ".join(vp["sources"])
+                sm_tag = " [from source map]" if vp.get("from_source_map") else ""
+                tqdm.write(
+                    f"{mag}    [{cats_str}] ({vp['confidence']}) {vp['method']} {vp['endpoint']}  param={vp['parameter']}{sm_tag}{rst}"
+                )
+                tqdm.write(f"{yel}      → {vp['source_file']}:{vp['line']}  ({srcs_str}){rst}")
+
         tqdm.write(f"\n  Total: {len(self.results)} results  |  Time: {elapsed:.2f}s")
         yel = "" if self.no_color else Fore.YELLOW
         grn = "" if self.no_color else Fore.GREEN
@@ -2234,6 +2290,8 @@ class PathPlunderer:
                 "results": [r.to_dict() for r in self.results],
                 "secrets": self.all_secrets,
                 "secrets_summary": sec_counts,
+                "vuln_params": self.vuln_params_findings,
+                "vuln_params_summary": vp_summary,
                 "browser_discovery": (
                     {
                         "engine": self.browser_report.engine,

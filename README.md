@@ -83,6 +83,8 @@ Most directory brute-forcers force an awkward trade-off: tools like **Gobuster**
 Instead of piping output between five unrelated scripts, PathPlunderer executes the full recon chain automatically when requested:
 - **Probe (ON by default, disable via `--no-probe`)**: Checks a curated, categorized sensitive-file collection (`env_and_config`, `deployment_and_framework`, `source_control`, `backups_and_archives`, `api_and_schema`, `debug_and_diagnostics`, `app_metadata`) across all discovered non-listing directories (capped safely at 100 directories) plus asset-derived paths, labeling `dir:` and `file:` in results.
 - **`--bypass-403` / `--bypass-only`**: Runs 100+ path, encoding, method, IIS/Tomcat/Spring Boot, and CDN header bypass variations automatically on `403` hits.
+- **`--crawl-secrets-only`**: Skips wordlist dirbusting, sensitive-file probing, 403 bypass, param-mine, and Wayback — runs only recursive crawling (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports, source maps), headless browser Sources discovery (unless `--no-browser`), and passive secrets detection.
+- **`--vuln-params` (OFF by default, strictly passive)**: Inspects collected URLs, HTML `<form>` elements, JS/TS `fetch`/`axios`/`jQuery`/`XMLHttpRequest` calls (including ES6 shorthand keys), OpenAPI/Swagger specs, recovered source-map content, and `--param-mine` findings across HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.) to flag candidate parameters for `XSS`, `SQLi`, `SSRF`, `LFI/Path Traversal`, `Open Redirect`, `IDOR/BOLA`, `CMDi`, `SSTI`, and `Auth/Privilege` — sends zero exploit payloads or extra HTTP requests.
 - **`--param-mine`**: Hunts hidden `GET`, `POST` form, `JSON`, and `X-*` header parameters using cache-busters and length/hash diffing, flagging reflected inputs.
 - **Enhanced Passive Secrets Engine (ON by default, disable via `--no-secrets`)**: Scans responses, linked `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`/`.map`/`.json`/`.css`/`.env`/`.yaml`/config assets (strictly same-origin by default), and source-map `sourcesContent` with zero external key-validation calls:
   - Context-classified **Google API / Maps / Gemini / OAuth** keys and **Firebase** client configuration (`public_config`, `info`) vs. credentials (`Firebase Credential`, `Firebase Server Key`).
@@ -322,6 +324,12 @@ pathplunderer -m dir -u https://target.com --cw quick
 # Tune headless browser settling wait, timeout, resource limit, and sitemap-index depth
 pathplunderer -m dir -u https://target.com --browser-settle 3.0 --browser-timeout 30 --max-browser-resources 300 --max-sitemap-depth 5
 
+# Crawl and find secrets ONLY (skips dirbust, probe, 403 bypass, param-mine, Wayback)
+pathplunderer -m dir -u https://target.com --crawl-secrets-only
+
+# Crawl + secrets ONLY, plus opt-in passive vulnerable-parameter audit (no exploit payloads)
+pathplunderer -m dir -u https://target.com --crawl-secrets-only --vuln-params
+
 # Disable default-ON browser discovery, probe, secrets, or source-map inspection
 # (legacy --browser-assets alias is still accepted; last flag wins with --no-browser)
 pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-sourcemaps
@@ -395,7 +403,7 @@ pathplunderer -m dir -u https://target.com --wayback-only --wayback-all -o wayba
 # Gentle scanning against strict WAFs + Burp Suite proxying & hit replay
 pathplunderer -m dir -u https://target.com --rate-limit 25 --delay 0.1 --auto-throttle --burp --replay-proxy http://127.0.0.1:8080
 
-# Export JSON (requires -o; includes secrets_summary + browser_discovery), JSONL, CSV + dedup-safe save/resume state
+# Export JSON (requires -o; includes secrets_summary + vuln_params_summary + browser_discovery), JSONL, CSV + dedup-safe save/resume state
 pathplunderer -m dir -u https://target.com -o scan.txt --json --jsonl endpoints.jsonl --csv endpoints.csv --save-state state.json
 pathplunderer -m dir -u https://target.com --resume state.json --save-state state.json
 ```
@@ -506,14 +514,14 @@ PathPlunderer/
 │   │   ├── secrets.py          # Enhanced passive secrets, Firebase, AES key/IV, Base64 & location-aware dedup
 │   │   └── validators.py       # Cross-mode input & option validation
 │   └── modes/
-│       ├── dir/                # scanner, recursion, crawler, browser_sources, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, interrupt
+│       ├── dir/                # scanner, recursion, crawler, browser_sources, asset_discovery, probe, directory_listing, filtering, smart_skip, endpoint_discovery, param_audit, interrupt
 │       ├── subdomain.py        # DNS subdomain enumeration
 │       ├── vhost.py            # Virtual host discovery
 │       ├── fuzz.py             # URL/body/header/cookie fuzzer
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 108 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 111 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

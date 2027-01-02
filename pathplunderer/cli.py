@@ -179,6 +179,8 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--probe-path", metavar="PATH", dest="probe_paths", action="append", default=[], help="Additional path context for endpoints discovered through probing. Can be specified multiple times (preserves target context).")
     g.add_argument("--list-dir", action="store_true", dest="list_dir", default=False, help="Enumerate and HEAD-check every file inside open directory listings found during scan")
     g.add_argument("--param-mine", action="store_true", dest="param_mine", default=False, help="Mine hidden GET/POST/header parameters on discovered pages (param-miner methodology)")
+    g.add_argument("--vuln-params", action="store_true", dest="vuln_params", default=False, help="Passively flag potentially vulnerable parameters (GET/POST/PUT/PATCH/DELETE/etc.) for XSS, SQLi, SSRF, LFI, Redirect, IDOR, CMDi, SSTI, Auth (OFF by default; no exploit payloads)")
+    g.add_argument("--crawl-secrets-only", action="store_true", dest="crawl_secrets_only", default=False, help="Skip dirbusting, probing, 403 bypass, param-mine, and Wayback — ONLY crawl (plus browser Sources/source maps unless disabled) and find secrets")
     g.add_argument("--no-secrets", action="store_false", dest="extract_secrets", default=True, help="Disable response-body secret/credential extraction  (secrets is ON by default)")
     g.add_argument("--wp-detect", action="store_true", dest="wp_detect", default=False, help="Detect WordPress theme/plugin names and versions from HTML during crawl")
 
@@ -518,6 +520,8 @@ def _print_root_help(no_color: bool = False) -> None:
     tqdm.write("")
     tqdm.write(f"{cyn_b}  HIGHLIGHTS & CONTEXT OPTIONS (v{VERSION}){rst}")
     tqdm.write("    --cw quick               Load deduplicated RAFT-medium wordlists (excludes small.txt)")
+    tqdm.write("    --crawl-secrets-only     Skip dirbust/probe/bypass/wayback — crawl & find secrets ONLY")
+    tqdm.write("    --vuln-params            Passively flag potential XSS/SQLi/SSRF/LFI/etc. params (OFF by default)")
     tqdm.write("    --no-probe / --no-secrets  Disable default-ON probing or passive secrets extraction")
     tqdm.write("    --no-browser             Disable default-ON headless Chromium/CDP browser Sources discovery")
     tqdm.write("    --browser-settle SEC     Settle wait after page load for dynamic chunks (default: 1.5s)")
@@ -536,6 +540,8 @@ def _print_root_help(no_color: bool = False) -> None:
         ("dir", "-u https://example.com --crawl-path /secure --probe-path /admin --case-sensitive-paths"),
         ("dir", "-u https://target.com --cw quick"),
         ("dir", "-u https://target.com --browser-settle 3.0"),
+        ("dir", "-u https://target.com --crawl-secrets-only"),
+        ("dir", "-u https://target.com --crawl-secrets-only --vuln-params"),
         ("dir", "-u https://target.com -w common.txt --no-browser --no-probe --no-secrets --no-sourcemaps"),
         ("dir", "-u https://target.com -w common.txt --param-mine"),
         ("dir", "-u https://target.com -w common.txt --bypass-403 --wayback"),
@@ -653,6 +659,15 @@ def main(argv: Optional[List[str]] = None) -> None:
                 mode_parser.error("--recurse and --no-recurse cannot be used together")
             if getattr(args, "bypass_only", False) and getattr(args, "wayback_only", False):
                 mode_parser.error("--bypass-only and --wayback-only cannot be used together")
+            if getattr(args, "crawl_secrets_only", False):
+                if getattr(args, "bypass_only", False):
+                    mode_parser.error("--crawl-secrets-only and --bypass-only cannot be used together")
+                if getattr(args, "wayback_only", False):
+                    mode_parser.error("--crawl-secrets-only and --wayback-only cannot be used together")
+                if not getattr(args, "crawl", True):
+                    mode_parser.error("--crawl-secrets-only cannot be used with --no-crawl")
+                if not getattr(args, "extract_secrets", True):
+                    mode_parser.error("--crawl-secrets-only cannot be used with --no-secrets")
 
             validate_positive_int("--threads", args.threads)
             validate_positive_int("--timeout", args.timeout)
@@ -712,7 +727,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 else:
                     mode_parser.error(f"Unknown --cw preset '{cw_val}'. Valid preset: quick (or omit for interactive menu)")
 
-            if not (args.bypass_only or args.wayback_only or quick_preset):
+            if not (args.bypass_only or args.wayback_only or args.crawl_secrets_only or quick_preset):
                 args.wordfile = _pick_wordlist_if_requested(
                     "dir",
                     args.wordfile,
@@ -766,6 +781,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 list_dir=args.list_dir,
                 no_redirect=args.no_redirect,
                 param_mine=args.param_mine,
+                vuln_params=args.vuln_params,
+                crawl_secrets_only=args.crawl_secrets_only,
                 crawl=args.crawl,
                 rate_limit=args.rate_limit,
                 delay=args.delay,
