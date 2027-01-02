@@ -2064,6 +2064,26 @@ class PathPlunderer:
             probe_cancel = self._interrupt.begin_scope("phase", "Probe")
             try:
                 probe_dirs = self._build_probe_dirs()
+                probe_crawl_seeds: List[CrawlTask] = []
+                probe_seed_lock = threading.Lock()
+
+                def _on_probe_response(p_url: str, p_resp: Any, p_src: str) -> None:
+                    p_bt = getattr(p_resp, "text", "") or ""
+                    if p_bt:
+                        with self._lock:
+                            self._crawl_page_bodies.append((p_url, p_bt))
+                    if self.crawl:
+                        with probe_seed_lock:
+                            probe_crawl_seeds.append(
+                                CrawlTask(
+                                    url=p_url,
+                                    depth=0,
+                                    source_page=p_src,
+                                    discovery_source="probe_seed",
+                                    prefetched_resp=p_resp,
+                                )
+                            )
+
                 prober = ProbeRunner(
                     base_url=self.url,
                     registry=self.registry,
@@ -2078,6 +2098,7 @@ class PathPlunderer:
                     do_extract_secrets=self.do_extract_secrets,
                     all_secrets=self.all_secrets,
                     on_body=self._analyze_body_live,
+                    on_response=_on_probe_response,
                     no_color=self.no_color,
                     stop_event=self._stop,
                     cancel_event=probe_cancel,
@@ -2088,6 +2109,11 @@ class PathPlunderer:
                 if not source_pages and self._initial_base_resp is not None:
                     source_pages = [(self.url, getattr(self._initial_base_resp, "text", "") or "")]
                 prober.run(probe_dirs, source_pages=source_pages)
+                if self.crawl and probe_crawl_seeds and not self._interrupt.is_aborted(probe_cancel):
+                    tqdm.write(
+                        f"{cyn}  [PROBE] Crawling links/assets inside {len(probe_crawl_seeds)} probe-discovered file(s)...{rst}"
+                    )
+                    self._run_crawl_from_seeds(probe_crawl_seeds, cancel_event=probe_cancel)
             finally:
                 self._interrupt.end_scope(probe_cancel)
                 probe_cancel.set()

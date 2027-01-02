@@ -314,7 +314,7 @@ When headless browser discovery and secrets detection run, PathPlunderer also pr
 | 3 | Rescans | `-g`, `-E`, `--links` | Re-scans discovered paths with harvested words or extensions |
 | 4 | Live Crawler | Always (off via `--no-crawl`) | Concurrent queue crawling HTML, JS/TS/CSS assets & imports, source maps (off via `--no-sourcemaps`), `robots.txt`, and `*sitemap*` files |
 | 5 | Browser Sources | Always (off via `--no-browser`) | Headless Chromium/Edge CDP (or Playwright) resource tree, parsed JS, dynamic chunks, workers/frames & source-map original source recovery |
-| 6 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts |
+| 6 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts, feeding hits back into live crawling & analysis |
 | 7 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
 | 8 | Param Miner | `--param-mine` (OFF by default) | Collects all params across all HTTP methods (with method, file & line, incl. browser Sources & source maps) + safe active GET/POST/JSON/Header probing |
 | 9 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
@@ -528,7 +528,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 115 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 116 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md

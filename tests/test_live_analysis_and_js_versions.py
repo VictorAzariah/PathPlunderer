@@ -199,3 +199,71 @@ def test_live_crawl_time_analysis_runs_simultaneously_and_exports_js_versions(tm
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_probe_discovered_files_are_crawled_and_analyzed_live(tmp_path: Path):
+    pages: Dict[str, tuple[int, str, str]] = {
+        "/": (200, "text/html", "<html><body>home</body></html>"),
+        "/env.js": (
+            200,
+            "application/javascript",
+            'import "/internal/probe-child.js";\n',
+        ),
+        "/internal/probe-child.js": (
+            200,
+            "application/javascript",
+            "/*! jQuery v3.5.1 */\n"
+            'const cfg = { db_password: "ProbeChildDummy!2027#Pass" };\n'
+            'fetch("/api/probe-action", { method: "POST", body: JSON.stringify({ redirect_url: "/" }) });\n',
+        ),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_HEAD(self) -> None:
+            self.do_GET(head_only=True)
+
+        def do_GET(self, head_only: bool = False) -> None:
+            path_only = self.path.split("?", 1)[0]
+            entry = pages.get(path_only)
+            if entry is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            code, ctype, body = entry
+            raw = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        wl = tmp_path / "wl.txt"
+        wl.write_text("dummy\n", encoding="utf-8")
+        scanner = PathPlunderer(
+            url=f"http://127.0.0.1:{port}/",
+            wordfile=str(wl),
+            probe=True,
+            crawl=True,
+            browser=False,
+            no_progress=True,
+            no_color=True,
+        )
+        results = scanner.checkAndRun()
+        found_urls = {r.url for r in results}
+        assert any(u.endswith("/env.js") for u in found_urls)
+        assert any(u.endswith("/internal/probe-child.js") for u in found_urls)
+        assert any(s["type"] == "Hardcoded Password" and "probe-child.js" in s["source_file"] for s in scanner.all_secrets)
+        assert any(vp["parameter"] == "redirect_url" and vp["source_file"] == "probe-child.js" for vp in scanner.vuln_params_findings)
+        assert any(j["library"] == "jQuery" and j["version"] == "3.5.1" and j["source_file"] == "probe-child.js" for j in scanner.js_versions)
+    finally:
+        server.shutdown()
+        server.server_close()
