@@ -159,7 +159,7 @@ class PathPlunderer:
         list_dir: bool = False,
         no_redirect: bool = False,
         param_mine: bool = False,
-        vuln_params: bool = False,
+        vuln_params: bool = True,
         crawl_secrets_only: bool = False,
         crawl: bool = True,
         rate_limit: float = DEFAULT_RATE_LIMIT,
@@ -1703,6 +1703,7 @@ class PathPlunderer:
                                 self._crawl_page_bodies.append((bres.url, bres.body))
                                 if self.do_extract_secrets:
                                     self._pending_secret_urls.append((bres.url, bres.body))
+                                if self.do_extract_secrets or self.vuln_params or self.param_mine:
                                     self._secret_provenance[bres.url] = {
                                         "target_url": self.url,
                                         "resource_url": bres.url,
@@ -1731,19 +1732,23 @@ class PathPlunderer:
                                 print_line=True,
                             )
 
-                    # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) into secrets pipeline
+                    # Feed recovered source-map original sources (sourcesContent & HTTP-recovered) into secrets & param pipelines
                     for sres in br_report.recovered_sources:
                         self._browser_resource_index[sres.url] = sres
-                        if sres.downloaded and sres.body and self.do_extract_secrets:
+                        if sres.downloaded and sres.body:
                             with self._lock:
-                                self._pending_secret_urls.append((sres.url, sres.body))
-                                self._secret_provenance[sres.url] = {
-                                    "target_url": self.url,
-                                    "resource_url": sres.parent_map_url or sres.url,
-                                    "original_source_path": sres.original_source_path,
-                                    "from_source_map": True,
-                                    "source_map_url": sres.parent_map_url,
-                                }
+                                if self.do_extract_secrets:
+                                    self._pending_secret_urls.append((sres.url, sres.body))
+                                if self.vuln_params or self.param_mine:
+                                    self._crawl_page_bodies.append((sres.url, sres.body))
+                                if self.do_extract_secrets or self.vuln_params or self.param_mine:
+                                    self._secret_provenance[sres.url] = {
+                                        "target_url": self.url,
+                                        "resource_url": sres.parent_map_url or sres.url,
+                                        "original_source_path": sres.original_source_path,
+                                        "from_source_map": True,
+                                        "source_map_url": sres.parent_map_url,
+                                    }
                         if sres.origin_source == "source_map_http" and sres.downloaded:
                             self.registry.mark_requested(sres.url)
                             self._record_and_print_result(
@@ -1937,6 +1942,10 @@ class PathPlunderer:
                 )
                 if self.url not in mine_targets:
                     mine_targets = [self.url] + mine_targets
+                pm_bodies: List[Tuple[str, str]] = []
+                with self._lock:
+                    pm_bodies.extend(self._pending_secret_urls)
+                    pm_bodies.extend(self._crawl_page_bodies)
                 mine_params(
                     urls=mine_targets,
                     results=self.results,
@@ -1949,6 +1958,9 @@ class PathPlunderer:
                     pause_event=self._pause,
                     interrupt_poll=self._interrupt.poll,
                     set_pbar=self._interrupt.set_pbar,
+                    target_url=self.url,
+                    page_bodies=pm_bodies,
+                    secret_provenance=self._secret_provenance,
                     on_result=lambda r, line: (self._record_and_print_result(r, print_line=False), self._log(line)),
                 )
             finally:
@@ -2031,7 +2043,7 @@ class PathPlunderer:
                 self._interrupt.end_scope(sec_cancel)
                 sec_cancel.set()
 
-        # PHASE 4b — Passive vulnerable-parameter audit (--vuln-params, OFF by default)
+        # PHASE 4b — Passive vulnerable-parameter audit (ON by default; disable via --no-vuln-params)
         if self.vuln_params and not self._stop.is_set():
             vp_bodies: List[Tuple[str, str]] = []
             with self._lock:
@@ -2142,6 +2154,7 @@ class PathPlunderer:
             ("Probe", "ON" if self.probe else "OFF"),
             ("Secrets", "ON" if self.do_extract_secrets else "OFF"),
             ("Vuln Params", "ON (passive)" if self.vuln_params else "OFF"),
+            ("Param Miner", "ON" if self.param_mine else "OFF"),
         ]
         if self.crawl_secrets_only:
             info.insert(1, ("Mode", "CRAWL + SECRETS ONLY"))
@@ -2177,6 +2190,7 @@ class PathPlunderer:
             by_status[r.status].append(r)
 
         cyn_b = "" if self.no_color else (Fore.CYAN + Style.BRIGHT)
+        rst = "" if self.no_color else Fore.RESET
         rst_all = "" if self.no_color else Style.RESET_ALL
         tqdm.write(f"{cyn_b}\n  ╔══ SUMMARY ══╗{rst_all}")
         for status in sorted(by_status):

@@ -306,6 +306,10 @@ class RecursiveCrawler:
             with self._lock:
                 for orig_path, orig_content in sm.sources_content:
                     self.pending_secret_urls.append((f"{map_url} -> {orig_path}", orig_content))
+        if self.crawled_page_bodies is not None:
+            with self._lock:
+                for orig_path, orig_content in sm.sources_content:
+                    self.crawled_page_bodies.append((f"{map_url} -> {orig_path}", orig_content))
 
         next_depth = task.depth + 1
         can_queue_children = self.max_depth <= 0 or next_depth <= self.max_depth

@@ -178,8 +178,8 @@ def _build_dir_parser() -> argparse.ArgumentParser:
     g.add_argument("--no-probe", action="store_false", dest="probe", default=True, help="Disable probing well-known sensitive files across discovered directories  (probe is ON by default)")
     g.add_argument("--probe-path", metavar="PATH", dest="probe_paths", action="append", default=[], help="Additional path context for endpoints discovered through probing. Can be specified multiple times (preserves target context).")
     g.add_argument("--list-dir", action="store_true", dest="list_dir", default=False, help="Enumerate and HEAD-check every file inside open directory listings found during scan")
-    g.add_argument("--param-mine", action="store_true", dest="param_mine", default=False, help="Mine hidden GET/POST/header parameters on discovered pages (param-miner methodology)")
-    g.add_argument("--vuln-params", action="store_true", dest="vuln_params", default=False, help="Passively flag potentially vulnerable parameters (GET/POST/PUT/PATCH/DELETE/etc.) for XSS, SQLi, SSRF, LFI, Redirect, IDOR, CMDi, SSTI, Auth (OFF by default; no exploit payloads)")
+    g.add_argument("--param-mine", action="store_true", dest="param_mine", default=False, help="Collect all params across all HTTP methods (with method, file & line, incl. browser Sources) + safe active hidden-param discovery  (OFF by default)")
+    g.add_argument("--no-vuln-params", action="store_false", dest="vuln_params", default=True, help="Disable passive vulnerable-parameter detection across crawled & browser Sources files  (ON by default; no exploit payloads)")
     g.add_argument("--crawl-secrets-only", action="store_true", dest="crawl_secrets_only", default=False, help="Skip dirbusting, probing, 403 bypass, param-mine, and Wayback — ONLY crawl (plus browser Sources/source maps unless disabled) and find secrets")
     g.add_argument("--no-secrets", action="store_false", dest="extract_secrets", default=True, help="Disable response-body secret/credential extraction  (secrets is ON by default)")
     g.add_argument("--wp-detect", action="store_true", dest="wp_detect", default=False, help="Detect WordPress theme/plugin names and versions from HTML during crawl")
@@ -521,7 +521,7 @@ def _print_root_help(no_color: bool = False) -> None:
     tqdm.write(f"{cyn_b}  HIGHLIGHTS & CONTEXT OPTIONS (v{VERSION}){rst}")
     tqdm.write("    --cw quick               Load deduplicated RAFT-medium wordlists (excludes small.txt)")
     tqdm.write("    --crawl-secrets-only     Skip dirbust/probe/bypass/wayback — crawl & find secrets ONLY")
-    tqdm.write("    --vuln-params            Passively flag potential XSS/SQLi/SSRF/LFI/etc. params (OFF by default)")
+    tqdm.write("    --no-vuln-params         Disable default-ON passive XSS/SQLi/SSRF/LFI/XXE/etc. param audit")
     tqdm.write("    --no-probe / --no-secrets  Disable default-ON probing or passive secrets extraction")
     tqdm.write("    --no-browser             Disable default-ON headless Chromium/CDP browser Sources discovery")
     tqdm.write("    --browser-settle SEC     Settle wait after page load for dynamic chunks (default: 1.5s)")
@@ -541,8 +541,7 @@ def _print_root_help(no_color: bool = False) -> None:
         ("dir", "-u https://target.com --cw quick"),
         ("dir", "-u https://target.com --browser-settle 3.0"),
         ("dir", "-u https://target.com --crawl-secrets-only"),
-        ("dir", "-u https://target.com --crawl-secrets-only --vuln-params"),
-        ("dir", "-u https://target.com -w common.txt --no-browser --no-probe --no-secrets --no-sourcemaps"),
+        ("dir", "-u https://target.com -w common.txt --no-browser --no-probe --no-secrets --no-vuln-params --no-sourcemaps"),
         ("dir", "-u https://target.com -w common.txt --param-mine"),
         ("dir", "-u https://target.com -w common.txt --bypass-403 --wayback"),
         ("subdomain", "--domain target.com -w subdomains.txt --resolver 8.8.8.8"),

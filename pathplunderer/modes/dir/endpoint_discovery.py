@@ -693,24 +693,71 @@ def mine_params(
     no_color: bool,
     stop_event: threading.Event,
     on_result: Callable[[ScanResult, str], None],
+    target_url: str = "",
+    page_bodies: Optional[List[Tuple[str, str]]] = None,
+    secret_provenance: Optional[Dict[str, Dict[str, Any]]] = None,
     cancel_event: Optional[threading.Event] = None,
     pause_event: Optional[threading.Event] = None,
     interrupt_poll: Optional[Callable[[], Any]] = None,
     set_pbar: Optional[Callable[[Any], None]] = None,
 ) -> int:
-    """Discover hidden GET, POST, JSON, and header parameters using Param Miner methodology."""
-    if not urls:
-        return 0
+    """Collect all params across all HTTP methods (with file & line, incl. browser Sources) + safe active probing."""
+    from .param_audit import extract_all_parameters
 
     cyn = "" if no_color else Fore.CYAN
     grn = "" if no_color else Fore.GREEN
+    yel = "" if no_color else Fore.YELLOW
     rst = "" if no_color else Fore.RESET
     b_grn = "" if no_color else (Fore.GREEN + Style.BRIGHT)
     s_rst = "" if no_color else Style.RESET_ALL
 
-    tqdm.write(f"{cyn}\n  [PARAM-MINE] Mining parameters across {len(urls)} URL(s)...{rst}")
+    # 1. Passively collect ALL parameters across ALL methods from URLs, HTML, JS/TS, OpenAPI, browser Sources & source maps
+    eff_target = target_url or (urls[0] if urls else "")
+    observed_params = extract_all_parameters(
+        target_url=eff_target,
+        results=results,
+        page_bodies=page_bodies or (),
+        secret_provenance=secret_provenance,
+    )
+    total_found = 0
+    observed_loc: Dict[Tuple[str, str], Tuple[str, int, bool]] = {}
+    if observed_params:
+        tqdm.write(f"{b_grn}\n  [PARAM-MINE] Collected {len(observed_params)} parameter(s) across all methods & sources:{s_rst}")
+        for op in observed_params:
+            p_name = str(op["parameter"])
+            p_method = str(op["method"])
+            p_ep = str(op["endpoint"])
+            p_file = str(op["source_file"])
+            p_line = int(op["line"])
+            p_from_sm = bool(op.get("from_source_map"))
+            srcs_str = ", ".join(op["sources"])
+            sm_tag = " [from source map]" if p_from_sm else ""
+            observed_loc[(p_method, p_name.lower())] = (p_file, p_line, p_from_sm)
+            observed_loc.setdefault(("ANY", p_name.lower()), (p_file, p_line, p_from_sm))
+            line = f"  [PARAM-MINE]   {p_method:<7} {p_ep}  param={p_name}  ({p_file}:{p_line})  [{srcs_str}]{sm_tag}"
+            tqdm.write(f"{grn}{line}{rst}")
+            note_prefix = "PARAM" if p_method == "GET" else ("PARAM-HDR" if p_method == "HEADER" else f"PARAM-{p_method}")
+            on_result(
+                ScanResult(
+                    url=p_ep,
+                    status=200,
+                    size=0,
+                    method=p_method,
+                    note=f"{note_prefix}:{p_name} ({p_file}:{p_line}){sm_tag}",
+                    source_page=str(op["source_url"]),
+                    discovery_source="param_mine_observed",
+                ),
+                line,
+            )
+            total_found += 1
 
-    existing_params: List[str] = []
+    if not urls:
+        tqdm.write(f"{cyn}\n  [PARAM-MINE] Done — {total_found} parameter(s) discovered.{rst}")
+        return total_found
+
+    tqdm.write(f"{cyn}\n  [PARAM-MINE] Active hidden-parameter probing across {len(urls)} URL(s) (safe GET/POST/JSON/HEADER)...{rst}")
+
+    existing_params: List[str] = [str(op["parameter"]) for op in observed_params]
     for r in results:
         qs = urlparse(r.url).query
         if qs:
@@ -730,7 +777,6 @@ def mine_params(
         f"{len(header_candidates)} header candidates{rst}"
     )
 
-    total_found = 0
     batch_size = 16
 
     import hashlib
@@ -907,17 +953,28 @@ def mine_params(
 
             if found_get or found_post or found_json or found_headers:
                 tqdm.write(f"{b_grn}\n  [PARAM-MINE] ✓ {target_url}{s_rst}")
+                src_fallback = urlparse(target_url).path.rsplit("/", 1)[-1] or target_url
+
+                def _loc_str(m_lbl: str, p_tok: str) -> str:
+                    hit = observed_loc.get((m_lbl, p_tok.lower())) or observed_loc.get(("ANY", p_tok.lower()))
+                    if hit:
+                        f_name, ln_no, from_sm = hit
+                        return f"{f_name}:{ln_no}{' [from source map]' if from_sm else ''}"
+                    return f"{src_fallback} (active-probe)"
+
                 for p in sorted(set(found_get)):
+                    p_tok = p.split()[0]
+                    loc_s = _loc_str("GET", p_tok)
                     xss_note = "  ← value reflected — potential XSS/injection" if "⚑" in p else ""
-                    line = f"  [PARAM-MINE]   GET    ?{p.split()[0]}=<value>{xss_note}"
+                    line = f"  [PARAM-MINE]   GET    ?{p_tok}=<value>  ({loc_s}){xss_note}"
                     tqdm.write(f"{grn}{line}{rst}")
                     on_result(
                         ScanResult(
-                            url=f"{target_url}?{p.split()[0]}=VALUE",
+                            url=f"{target_url}?{p_tok}=VALUE",
                             status=base_status,
                             size=base_size,
                             method="GET",
-                            note=f"PARAM:{p}",
+                            note=f"PARAM:{p} ({loc_s})",
                             source_page=target_url,
                             discovery_source="param_mine",
                         ),
@@ -925,8 +982,10 @@ def mine_params(
                     )
                     total_found += 1
                 for p in sorted(set(found_post)):
+                    p_tok = p.split()[0]
+                    loc_s = _loc_str("POST", p_tok)
                     xss_note = "  ← value reflected" if "⚑" in p else ""
-                    line = f"  [PARAM-MINE]   POST   {p.split()[0]}=<value>{xss_note}"
+                    line = f"  [PARAM-MINE]   POST   {p_tok}=<value>  ({loc_s}){xss_note}"
                     tqdm.write(f"{grn}{line}{rst}")
                     on_result(
                         ScanResult(
@@ -934,7 +993,7 @@ def mine_params(
                             status=base_status,
                             size=base_size,
                             method="POST",
-                            note=f"PARAM-POST:{p}",
+                            note=f"PARAM-POST:{p} ({loc_s})",
                             source_page=target_url,
                             discovery_source="param_mine",
                         ),
@@ -942,8 +1001,10 @@ def mine_params(
                     )
                     total_found += 1
                 for p in sorted(set(found_json)):
+                    p_tok = p.split()[0]
+                    loc_s = _loc_str("POST", p_tok)
                     xss_note = "  ← value reflected" if "⚑" in p else ""
-                    line = f"  [PARAM-MINE]   JSON   {p.split()[0]}=<value>{xss_note}"
+                    line = f"  [PARAM-MINE]   JSON   {p_tok}=<value>  ({loc_s}){xss_note}"
                     tqdm.write(f"{cyn}{line}{rst}")
                     on_result(
                         ScanResult(
@@ -951,7 +1012,7 @@ def mine_params(
                             status=base_status,
                             size=base_size,
                             method="POST",
-                            note=f"PARAM-JSON:{p}",
+                            note=f"PARAM-JSON:{p} ({loc_s})",
                             source_page=target_url,
                             discovery_source="param_mine",
                         ),
@@ -959,8 +1020,10 @@ def mine_params(
                     )
                     total_found += 1
                 for h in sorted(set(found_headers)):
+                    h_tok = h.split()[0]
+                    loc_s = _loc_str("HEADER", h_tok)
                     xss_note = "  ← value reflected" if "⚑" in h else ""
-                    line = f"  [PARAM-MINE]   HEADER {h.split()[0]}: <value>{xss_note}"
+                    line = f"  [PARAM-MINE]   HEADER {h_tok}: <value>  ({loc_s}){xss_note}"
                     tqdm.write(f"{cyn}{line}{rst}")
                     on_result(
                         ScanResult(
@@ -968,7 +1031,7 @@ def mine_params(
                             status=base_status,
                             size=base_size,
                             method="GET",
-                            note=f"PARAM-HDR:{h}",
+                            note=f"PARAM-HDR:{h} ({loc_s})",
                             source_page=target_url,
                             discovery_source="param_mine",
                         ),

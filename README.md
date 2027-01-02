@@ -83,9 +83,9 @@ Most directory brute-forcers force an awkward trade-off: tools like **Gobuster**
 Instead of piping output between five unrelated scripts, PathPlunderer executes the full recon chain automatically when requested:
 - **Probe (ON by default, disable via `--no-probe`)**: Checks a curated, categorized sensitive-file collection (`env_and_config`, `deployment_and_framework`, `source_control`, `backups_and_archives`, `api_and_schema`, `debug_and_diagnostics`, `app_metadata`) across all discovered non-listing directories (capped safely at 100 directories) plus asset-derived paths, labeling `dir:` and `file:` in results.
 - **`--bypass-403` / `--bypass-only`**: Runs 100+ path, encoding, method, IIS/Tomcat/Spring Boot, and CDN header bypass variations automatically on `403` hits.
-- **`--crawl-secrets-only`**: Skips wordlist dirbusting, sensitive-file probing, 403 bypass, param-mine, and Wayback — runs only recursive crawling (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports, source maps), headless browser Sources discovery (unless `--no-browser`), and passive secrets detection.
-- **`--vuln-params` (OFF by default, strictly passive)**: Inspects collected URLs, HTML `<form>` elements, JS/TS `fetch`/`axios`/`jQuery`/`XMLHttpRequest` calls (including ES6 shorthand keys), OpenAPI/Swagger specs, recovered source-map content, and `--param-mine` findings across HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.) to flag candidate parameters for `XSS`, `SQLi`, `SSRF`, `LFI/Path Traversal`, `Open Redirect`, `IDOR/BOLA`, `CMDi`, `SSTI`, and `Auth/Privilege` — sends zero exploit payloads or extra HTTP requests.
-- **`--param-mine`**: Hunts hidden `GET`, `POST` form, `JSON`, and `X-*` header parameters using cache-busters and length/hash diffing, flagging reflected inputs.
+- **Default-ON Passive Vulnerable-Parameter Audit (disable ONLY via `--no-vuln-params`)**: Automatically analyzes crawled pages, HTML `<form>` & `htmx` attributes, JS/TS `fetch`/`Request`/`axios`/`HttpClient`/`ky`/`jQuery`/`XHR`/`URLSearchParams`/`GraphQL` calls (brace-balanced, comment-masked, ES6 shorthand & nested JSON aware), OpenAPI/Swagger specs (with `$ref`, `allOf`/`oneOf`/`anyOf` & exact line numbers), **headless browser Sources**, and **recovered source-map `sourcesContent`** (even with `--no-secrets`) across all HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.) — flagging candidate parameters for **`XSS`, `SQLi`, `SSRF`, `LFI/Path Traversal`, `Open Redirect`, `IDOR/BOLA`, `CMDi`, `SSTI`, `XXE`, and `Auth/Privilege`** with exact `source_file:line` provenance and zero exploit payloads or extra HTTP requests.
+- **`--crawl-secrets-only`**: Skips wordlist dirbusting, sensitive-file probing, 403 bypass, param-mine, and Wayback — runs only recursive crawling (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports, source maps), headless browser Sources discovery (unless `--no-browser`), passive secrets detection, and default-ON passive vulnerable-parameter detection (unless `--no-vuln-params`).
+- **`--param-mine` (OFF by default)**: Collects **all** parameters across **all** HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `HEADER`) from crawled files, **browser Sources**, and source maps — explicitly reporting **method, file, and line** — and then runs safe active differential probing (`GET`, `POST` form, `POST` JSON, `HEADER`) with cache-busters and reflection detection.
 - **Enhanced Passive Secrets Engine (ON by default, disable via `--no-secrets`)**: Scans responses, linked `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.jsx`/`.map`/`.json`/`.css`/`.env`/`.yaml`/config assets (strictly same-origin by default), and source-map `sourcesContent` with zero external key-validation calls:
   - Context-classified **Google API / Maps / Gemini / OAuth** keys and **Firebase** client configuration (`public_config`, `info`) vs. credentials (`Firebase Credential`, `Firebase Server Key`).
   - **Hardcoded AES Key & IV correlation** for CryptoJS (including obfuscated/minified `n().enc.Utf8.parse(...)` & `n().AES.encrypt(..., { iv, mode: CBC, padding: Pkcs7 })`), Node `createCipheriv`/`createDecipheriv`, Java `SecretKeySpec`/`IvParameterSpec`, Python `AES.new`, and PHP `openssl_encrypt`/`openssl_decrypt` — without flagging arbitrary 16/24/32-char strings.
@@ -112,6 +112,7 @@ Unlike tools that force you to memorize SecLists paths on disk every scan:
 | **Live Recursive Crawling** (`robots.txt`, `*sitemap*`, HTML/JS/TS/CSS/imports) | ✅ Default ON | ❌ | ⚠️ Basic | ❌ | ✅ Link extraction |
 | **All-Directory Sensitive-File Probing** (curated `KNOWN_PATHS`) | ✅ Default ON (`--no-probe`) | ❌ | ❌ | ❌ | ❌ |
 | **Passive Secrets Scanning** (API/Firebase/AES Key+IV/Base64/usernames/passwords) | ✅ Default ON (`--no-secrets`) | ❌ | ❌ | ❌ | ❌ |
+| **Passive Vulnerable-Parameter Audit** (XSS/SQLi/SSRF/LFI/Redirect/IDOR/CMDi/SSTI/XXE/Auth across all HTTP methods + browser Sources & source maps) | ✅ Default ON (`--no-vuln-params`) | ❌ | ❌ | ❌ | ❌ |
 | **Soft-404 / Wildcard Filtering & `429`/`503` Backoff** | ✅ Built-in | ⚠️ Basic | ✅ Built-in | ⚠️ Auto-calibrate | ✅ Auto-calibrate |
 | **403 Bypass, Param Miner, Wayback & Open Dir Listing** | ✅ Built-in | ❌ | ❌ | ❌ | ❌ |
 | **Interactive `Ctrl+C` Control & Smart Static-Skip** | ✅ Skip dir / quit / continue | ❌ Aborts | ⚠️ Pause / quit | ❌ Aborts | ⚠️ Cancel / menu |
@@ -294,6 +295,11 @@ When headless browser discovery and secrets detection run, PathPlunderer also pr
   AES Key/IV Findings     : ...
   Firebase Configurations : ...
   Base64 Findings         : ...
+
+  [Potential Vulnerable Parameters] (passive heuristic — not confirmed vulns)
+  Total Candidates        : ...
+  XSS / SQLi / SSRF / ... : ...
+  HTTP Methods            : DELETE=..., GET=..., PATCH=..., POST=..., PUT=...
 ```
 
 #### Scan Phases
@@ -307,15 +313,16 @@ When headless browser discovery and secrets detection run, PathPlunderer also pr
 | 5 | Browser Sources | Always (off via `--no-browser`) | Headless Chromium/Edge CDP (or Playwright) resource tree, parsed JS, dynamic chunks, workers/frames & source-map original source recovery |
 | 6 | Probe | Always (off via `--no-probe`) | Probes curated categorized sensitive files across all discovered directories & `--probe-path` contexts |
 | 7 | Listing Check | `--list-dir` | `HEAD`-verifies items inside open directory listings |
-| 8 | Param Miner | `--param-mine` | Mines hidden GET/POST/JSON parameters and `X-*` headers with reflection checks |
+| 8 | Param Miner | `--param-mine` (OFF by default) | Collects all params across all HTTP methods (with method, file & line, incl. browser Sources & source maps) + safe active GET/POST/JSON/Header probing |
 | 9 | 403 Bypass | `--bypass-403` / `--bypass-only` | Tests 100+ path/encoding/method/header bypass techniques |
 | 10 | Secrets | Always (off via `--no-secrets`) | Passive detection: cloud/API keys, Firebase config vs creds, AES key/IV, Base64, passwords/emails, browser & source-map `sourcesContent` (location-aware dedup) |
-| 11 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
+| 11 | Vuln Params | Always (off via `--no-vuln-params`) | Passive cross-method audit (incl. browser Sources & source maps): XSS, SQLi, SSRF, LFI, Open Redirect, IDOR/BOLA, CMDi, SSTI, XXE & Auth/Privilege (no exploit payloads) |
+| 12 | Wayback | `--wayback` / `--wayback-only` | Queries Wayback Machine CDX API for historical endpoints |
 
 #### Essential Examples
 
 ```bash
-# Quick default scan (smart recursion + live crawl + headless browser Sources + source maps + probe + secrets + common.txt)
+# Quick default scan (smart recursion + live crawl + headless browser Sources + source maps + probe + secrets + vuln-params + common.txt)
 pathplunderer -m dir -u https://target.com
 
 # Quick RAFT-medium preset (excludes small.txt, deduplicates entries)
@@ -324,15 +331,12 @@ pathplunderer -m dir -u https://target.com --cw quick
 # Tune headless browser settling wait, timeout, resource limit, and sitemap-index depth
 pathplunderer -m dir -u https://target.com --browser-settle 3.0 --browser-timeout 30 --max-browser-resources 300 --max-sitemap-depth 5
 
-# Crawl and find secrets ONLY (skips dirbust, probe, 403 bypass, param-mine, Wayback)
+# Crawl and find secrets + passive vuln params (skips dirbust, probe, 403 bypass, param-mine, Wayback)
 pathplunderer -m dir -u https://target.com --crawl-secrets-only
 
-# Crawl + secrets ONLY, plus opt-in passive vulnerable-parameter audit (no exploit payloads)
-pathplunderer -m dir -u https://target.com --crawl-secrets-only --vuln-params
-
-# Disable default-ON browser discovery, probe, secrets, or source-map inspection
+# Disable default-ON browser discovery, probe, secrets, vuln-params, or source-map inspection
 # (legacy --browser-assets alias is still accepted; last flag wins with --no-browser)
-pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-sourcemaps
+pathplunderer -m dir -u https://target.com --no-browser --no-probe --no-secrets --no-vuln-params --no-sourcemaps
 
 # Custom status-code filter (overrides default 200-399,401,403,500-599 across dirbust, crawl & probe)
 pathplunderer -m dir -u https://target.com -s 200,301,403
@@ -390,7 +394,7 @@ pathplunderer -m dir -u https://target.com --filter-similar-to https://target.co
 #### Post-Discovery Recon, Rate Limiting, Proxy, Exports & Resume
 
 ```bash
-# Hidden GET / POST / JSON / Header Parameter Mining
+# Collect ALL params across ALL methods (method + file + line, incl. browser Sources) + safe active probing
 pathplunderer -m dir -u https://target.com --param-mine
 
 # 403 Bypass only on specific URLs (skips wordlist scan)
@@ -521,7 +525,7 @@ PathPlunderer/
 │       ├── cloud.py            # AWS S3, GCP & Azure enumeration
 │       └── xmlrpc.py           # WordPress XML-RPC checker (UTF-8, XML-escaped, POST-redirect safe)
 ├── Wordlists/                  # 73 curated SecLists-based wordlists (`common.txt` auto-loaded)
-├── tests/                      # 111 offline pytest tests using local HTTP fixtures & headless CDP
+├── tests/                      # 112 offline pytest tests using local HTTP fixtures & headless CDP
 ├── requirements.txt
 ├── README.md
 ├── CHANGELOG.md
