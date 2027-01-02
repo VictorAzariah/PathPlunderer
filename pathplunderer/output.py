@@ -222,7 +222,7 @@ def pretty_banner(no_color: bool = False) -> str:
             + _col(f"by {AUTHOR}", dim_col)
         )
 
-    return "\n" + "\n".join(art_out) + "\n\n" + tagline_line + "\n"
+    return "\n" + "\n".join(art_out) + "\n\n" + tagline_line + "\n\n"
 
 
 def mode_header(mode_name: str, color: str, desc: str, no_color: bool = False) -> str:
@@ -232,10 +232,10 @@ def mode_header(mode_name: str, color: str, desc: str, no_color: bool = False) -
     return (
         banner
         + divider("═", no_color=no_color)
-        + "\n"
-        + f"  {label}  —  {desc}\n"
+        + "\n\n"
+        + f"  {label}  —  {desc}\n\n"
         + divider(no_color=no_color)
-        + "\n"
+        + "\n\n"
     )
 
 
